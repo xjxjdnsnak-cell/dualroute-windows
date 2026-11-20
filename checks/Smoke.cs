@@ -1,0 +1,584 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Net.Sockets;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
+using System.Threading.Tasks;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Interop;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using System.Windows.Threading;
+using System.Xml.Linq;
+
+namespace DualRoute
+{
+    internal static class Smoke
+    {
+        private static readonly string Output = Path.Combine(Path.GetDirectoryName(Launcher.ExePath), "checks");
+
+        [STAThread]
+        private static int Main(string[] args)
+        {
+            if (args.Length == 4 && args[0] == "--wire") return Wire(args[1], args[2], args[3]);
+            if (args.Length == 1 && args[0] == "--fixture-window") return FixtureWindow();
+            Console.OutputEncoding = System.Text.Encoding.UTF8;
+            Directory.CreateDirectory(Output);
+            string suite = args.FirstOrDefault() ?? "--basic";
+            string log = Path.Combine(Output, suite.TrimStart('-') + ".txt");
+            using (var stream = new StreamWriter(log))
+            {
+                stream.AutoFlush = true;
+                try
+                {
+                    if (suite == "--gui") return Gui(stream);
+                    if (suite == "--wfp") LiveWfp(stream);
+                    else Basic(stream);
+                    return 0;
+                }
+                catch (Exception ex)
+                {
+                    Report(stream, "FAIL " + ex);
+                    return 1;
+                }
+            }
+        }
+
+        private static void Basic(TextWriter log)
+        {
+            var dual = new ProbeSnapshot(new int?[] { 15, 30 }, new int?[] { 45, 60 });
+            var partial = new ProbeSnapshot(new int?[] { 15, 30 }, new int?[] { 2, null });
+            var near = new ProbeSnapshot(new int?[] { 10, 15 }, new int?[] { 8, 13 });
+            var six = new ProbeSnapshot(new int?[] { null, null }, new int?[] { 30, null });
+            var four = new ProbeSnapshot(new int?[] { 30, null }, new int?[] { null, null });
+            var down = new ProbeSnapshot(new int?[] { null, null }, new int?[] { null, null });
+            Check(Policy.Select(Mode.Automatic, dual, Family.IPv6) == Family.IPv4, "automatic compares paired latency");
+            Check(Policy.Select(Mode.Automatic, partial, Family.IPv6) == Family.IPv4, "automatic values probe coverage");
+            Check(Policy.Select(Mode.Automatic, near, Family.IPv4) == Family.IPv4, "automatic has hysteresis");
+            Check(Policy.Select(Mode.Automatic, near, Family.Any) == Family.IPv6, "automatic tie default");
+            Check(Policy.Select(Mode.Prefer4, six, Family.IPv4) == Family.IPv6, "IPv4 preference falls back");
+            Check(Policy.Select(Mode.Prefer6, four, Family.IPv6) == Family.IPv4, "IPv6 preference falls back");
+            Check(Policy.Select(Mode.Prefer6, partial, Family.IPv4) == Family.IPv6, "explicit preference ranks availability above latency");
+            Check(Policy.Select(Mode.Prefer4, dual, Family.IPv6) == Family.IPv4, "explicit IPv4 priority");
+            Check(Policy.Select(Mode.Automatic, down, Family.IPv4) == Family.Any, "loss of both families releases restriction");
+            Check(Policy.Select(Mode.Automatic, null, Family.Any) == Family.Any, "initial probe is fail-open");
+            Check(Policy.Select(Mode.Only4, six, Family.Any) == Family.IPv4, "forced IPv4");
+            Check(Policy.Select(Mode.Only6, four, Family.Any) == Family.IPv6, "forced IPv6");
+            Check(Policy.Select(Mode.Windows, dual, Family.IPv4) == Family.Any, "follow Windows");
+            Report(log, "PASS 13 policy assertions");
+
+            string settings = Path.Combine(Output, "profiles-" + Guid.NewGuid().ToString("N") + ".xml");
+            var store = new ProfileStore(settings);
+            try
+            {
+                Check(store.Load().Count == 0, "missing profile file starts empty");
+                string program = Path.Combine(Path.GetPathRoot(Launcher.ExePath), @"下载 软件\测试.ExE");
+                new XElement("profiles", new XAttribute("version", 1),
+                    new XElement("app", new XAttribute("path", program), new XAttribute("strategy", Mode.Prefer6))).Save(settings);
+                Check(store.Load().Single().Mode == Mode.Prefer6 && store.Load().Single().ProgramPaths.SequenceEqual(new[] { program }), "read v1 single-program rules");
+                store.Save(new[] { new Profile(program, Mode.Prefer6) });
+                Check(store.Load().Single().Path == program && store.Load().Single().Mode == Mode.Prefer6, "Unicode profile roundtrip");
+                store.Save(new[] { new Profile(program, Mode.Only4) });
+                Check(store.Load().Single().Mode == Mode.Only4, "atomic replacement");
+                Expect<ArgumentException>(() => new Profile("relative.exe", Mode.Only4), "relative path");
+                Expect<ArgumentException>(() => new Profile(@"\relative.exe", Mode.Only4), "drive-relative path");
+                Expect<ArgumentException>(() => new Profile(@"C:\sample.txt", Mode.Only4), "non-executable extension");
+                store.Save(new[] { new Profile(program, Mode.Windows), new Profile(program.ToLowerInvariant(), Mode.Only4) });
+                Expect<InvalidDataException>(() => store.Load(), "duplicate paths");
+                store.Save(new Profile[0]);
+                Check(store.Load().Count == 0, "removing final rule persists");
+                string helper = Path.Combine(Path.GetDirectoryName(program), "testhelper.exe");
+                var grouped = new Profile(program, Mode.Only6, "识图应用", new[] { helper });
+                store.Save(new[] { grouped });
+                var restored = store.Load().Single().WithMode(Mode.Only4);
+                Check(restored.Name == "识图应用" && restored.ProgramPaths.SequenceEqual(new[] { program, helper }), "group and labels survive load and change");
+                var appRules = new[] { new RuleRow(restored) };
+                var missing = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var decisions = MainWindow.ChooseRules(appRules, null, missing);
+                Check(decisions.Count == 2 && decisions.Values.All(value => value == Family.IPv4), "the app rule applies to both executables");
+                missing.Add(program);
+                decisions = MainWindow.ChooseRules(appRules, null, missing);
+                Check(decisions.Count == 1 && decisions.ContainsKey(helper), "an unavailable file does not block applying the group to the remaining executables");
+                store.Save(new[] { grouped, new Profile(helper.ToUpperInvariant(), Mode.Windows) });
+                Expect<InvalidDataException>(() => store.Load(), "duplicate executable across two named rules");
+            }
+            finally { File.Delete(settings); }
+            Report(log, "PASS v1 settings, v2 grouped settings, change persistence, duplicate protection and per-file policy mapping");
+
+            Check(Marshal.SizeOf(typeof(Native.Session)) == 72, "FWPM_SESSION0 size");
+            Check(Marshal.SizeOf(typeof(Native.Sublayer)) == 72, "FWPM_SUBLAYER0 size");
+            Check(Marshal.SizeOf(typeof(Native.Filter)) == 200, "FWPM_FILTER0 size");
+            Check(Marshal.SizeOf(typeof(Native.Condition)) == 40, "FWPM_FILTER_CONDITION0 size");
+            Check(Marshal.OffsetOf(typeof(Native.Filter), "Context").ToInt32() == 152, "FWPM_FILTER0 union alignment");
+            IntPtr appId;
+            uint result = Native.FwpmGetAppIdFromFileName0(Launcher.ExePath, out appId);
+            Check(result == 0 && appId != IntPtr.Zero, "Windows resolves process ID blob");
+            try
+            {
+                var blob = (Native.Blob)Marshal.PtrToStructure(appId, typeof(Native.Blob));
+                string id = Marshal.PtrToStringUni(blob.Data, (int)blob.Size / 2).TrimEnd('\0');
+                Check(id.EndsWith(Path.GetFileName(Launcher.ExePath), StringComparison.OrdinalIgnoreCase), "device path for executable");
+            }
+            finally { Native.FwpmFreeMemory0(ref appId); }
+            var data = new Native.Session { Display = new Native.Display("DualRoute smoke", null), Flags = Native.Dynamic };
+            Native.EngineHandle engine;
+            result = Native.FwpmEngineOpen0(null, Native.AuthWinnt, IntPtr.Zero, ref data, out engine);
+            Check(result == 0, "open Windows filtering platform " + result);
+            using (engine) { Check(!engine.IsInvalid, "filter engine handle"); }
+            Report(log, "PASS WFP structure layout, native engine open, native App ID resolution");
+
+            var results = NetworkProbe.Measure().GetAwaiter().GetResult();
+            Report(log, "Live TCP 443 probe: IPv4 " + Format(results.Samples4) + "; IPv6 " + Format(results.Samples6));
+            TestDiscovery(log);
+            Check(ProcessNetwork.ReadConnections(new[] { Launcher.ExePath }).ContainsKey(Launcher.ExePath), "read both TCP tables");
+            if (results.Samples4[0].HasValue) CheckConnectionCount("223.5.5.5", false);
+            if (results.Samples6[0].HasValue) CheckConnectionCount("2400:3200::1", true);
+            Report(log, "PASS process picker source and both TCP tables, including counts for reachable live sessions");
+        }
+
+        private static void TestDiscovery(TextWriter log)
+        {
+            const string main = @"C:\Games\Steam\steam.exe";
+            const string helper = @"C:\Games\Steam\bin\steamwebhelper.exe";
+            const string shared = @"C:\Shared\steamwebhelper.exe";
+            const string sibling = @"C:\Games\Steam\Separate.exe";
+            var definitions = new[]
+            {
+                new DiscoveredProcess(1, 0, 1, main),
+                new DiscoveredProcess(2, 1, 2, helper),
+                new DiscoveredProcess(3, 2, 3, helper),
+                new DiscoveredProcess(4, 1, 4, shared),
+                new DiscoveredProcess(5, 1, 5, sibling),
+            };
+            var windows = new[] { new AppWindow(helper, "Steam 游戏库"), new AppWindow(sibling, "独立窗口") };
+            Func<string, ProgramIdentity> metadata = path => new ProgramIdentity(path, path == main ? "Steam"
+                : (path == sibling ? "Separate App" : "Steam Client WebHelper"), null, "Valve Corporation");
+            var apps = ApplicationDiscovery.Group(definitions, windows, metadata, false);
+            var steam = apps.Single(app => app.MainPath == main);
+            Check(steam.HasWindow && steam.Title == "Steam 游戏库" && steam.Name == "Steam", "helper's window is shown under the main product label");
+            Check(steam.Programs.Select(program => program.Path).SequenceEqual(new[] { main, helper }), "related Steam helper bundled, shared and independent exe paths not included");
+            Check(steam.Matches("游戏库") && steam.Matches("steamwebhelper"), "search matches visible window title and helper filename");
+            Check(apps.Any(app => app.MainPath == sibling && app.HasWindow) && apps.Any(app => app.MainPath == shared && !app.HasWindow), "separate app and out-of-tree exe remain available");
+            var mixed = definitions.Concat(new[] { new DiscoveredProcess(6, 0, 6, helper) }).ToArray();
+            Check(ApplicationDiscovery.Group(mixed, windows, metadata, false).Single(app => app.MainPath == main).Programs.Length == 1,
+                "ambiguous processes sharing an executable remain independent");
+            var reusedParent = new[] { new DiscoveredProcess(1, 0, 9, main), new DiscoveredProcess(2, 1, 2, helper) };
+            Check(ApplicationDiscovery.Group(reusedParent, windows, metadata, false).Length == 2, "reused parent ID does not cause auto-grouping");
+
+            var live = ApplicationDiscovery.Read(Launcher.ExePath);
+            Check(live.Length > 0 && live.Any(app => app.HasWindow && app.Icon != null), "live Windows catalog includes window applications with icons");
+            var paths = live.SelectMany(app => app.Programs.Select(program => program.Path)).ToArray();
+            Check(paths.Length == paths.Distinct(StringComparer.OrdinalIgnoreCase).Count(), "every live executable is in a single catalog row");
+            var liveSteam = live.FirstOrDefault(app => app.Name == "Steam");
+            if (liveSteam != null) Report(log, "Live Steam catalog: " + String.Join(", ", liveSteam.Programs.Select(program => program.FileName)));
+            Report(log, "PASS grouped app identity, window title search, conservative association, and live icon catalog");
+        }
+
+        private static void CheckConnectionCount(string address, bool ipv6)
+        {
+            var ip = IPAddress.Parse(address);
+            using (var client = new TcpClient(ip.AddressFamily))
+            {
+                Check(client.ConnectAsync(ip, 443).Wait(2500), "open observed TCP session " + ip);
+                var count = ProcessNetwork.ReadConnections(new[] { Launcher.ExePath })[Launcher.ExePath];
+                Check(ipv6 ? count.V6 > 0 : count.V4 > 0, "established TCP session is counted in its address family " + ip);
+            }
+        }
+
+        private static int Gui(TextWriter log)
+        {
+            string path = Path.Combine(Output, "gui-" + Guid.NewGuid().ToString("N") + ".xml");
+            string fixturePath = Path.Combine(Output, "PickerWindowFixture.exe");
+            var store = new ProfileStore(path);
+            Process fixture = null;
+            try
+            {
+                File.Copy(Launcher.ExePath, fixturePath, true);
+                fixture = Process.Start(new ProcessStartInfo(fixturePath, "--fixture-window") { UseShellExecute = false, CreateNoWindow = true });
+                var app = new Application { ShutdownMode = ShutdownMode.OnMainWindowClose };
+                app.Resources.MergedDictionaries.Add(Launcher.Load<ResourceDictionary>("Theme.xaml"));
+                var main = new MainWindow(store, false, false).Window;
+                main.Top = 80;
+                main.Left = 80;
+                main.WindowStartupLocation = WindowStartupLocation.Manual;
+                main.Loaded += async (sender, args) =>
+                {
+                    try
+                    {
+                        await Task.Delay(2600);
+                        Check(!((Button)main.FindName("Toggle")).IsEnabled, "empty rules prevent activation");
+                        Capture(main, "01-empty.png");
+                        await ChooseRunning(main, fixture, true);
+                        Check(store.Load().Single().Path == fixturePath && store.Load().Single().Mode == Mode.Automatic, "add running app by dragging to its window");
+
+                        var combo = ChildControls<ComboBox>(main).Single();
+                        combo.IsDropDownOpen = true;
+                        await Task.Delay(150);
+                        Check(combo.Items.Count == 6 && combo.IsDropDownOpen, "strategy menu exposes six policies");
+                        combo.IsDropDownOpen = false;
+                        combo.SetCurrentValue(ComboBox.SelectedValueProperty, Mode.Only6);
+                        await Task.Delay(180);
+                        Check(store.Load().Single().Mode == Mode.Only6, "selection persists");
+                        Check(((Button)main.FindName("Toggle")).IsEnabled, "configured strategy enables activation");
+                        Capture(main, "03-rules.png");
+
+                        await ChooseRunning(main, fixture, false);
+                        Check(store.Load().Count == 1, "duplicate application is rejected");
+                        await CheckDetails(main, fixturePath);
+                        ChildControls<Button>(main).Single(button => button.Name == "RemoveRule").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                        Check(store.Load().Count == 0, "delete rule persists");
+                        Report(log, "PASS live WPF picker, display-name/window-title search, crosshair drag to a separate window, add, policy edit, details, duplicate handling and removal");
+                        main.Close();
+                    }
+                    catch (Exception ex)
+                    {
+                        Report(log, "FAIL " + ex);
+                        app.Shutdown(1);
+                    }
+                };
+                return app.Run(main);
+            }
+            finally
+            {
+                if (fixture != null)
+                {
+                    using (fixture) if (!fixture.HasExited) { fixture.Kill(); fixture.WaitForExit(); }
+                }
+                File.Delete(fixturePath);
+                File.Delete(path);
+            }
+        }
+
+        private static int FixtureWindow()
+        {
+            var workArea = SystemParameters.WorkArea;
+            var fixture = new Window
+            {
+                Title = "双栈窗口识别测试",
+                Width = 240, Height = 118,
+                Left = workArea.Right - 250, Top = workArea.Top + 16,
+                WindowStartupLocation = WindowStartupLocation.Manual,
+                Topmost = true,
+                Content = new TextBlock { Text = "测试目标窗口", HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center },
+            };
+            return new Application().Run(fixture);
+        }
+
+        private static async Task ChooseRunning(Window main, Process fixture, bool drag)
+        {
+            Exception error = null;
+            var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(150) };
+            int attempts = 0;
+            timer.Tick += async (sender, args) =>
+            {
+                var picker = main.OwnedWindows.OfType<Window>().FirstOrDefault(window => window.IsVisible);
+                try
+                {
+                    if (++attempts > 30) throw new TimeoutException("Running program picker did not populate");
+                    if (picker == null) return;
+                    var list = (ListBox)picker.FindName("Programs");
+                    var target = (Button)picker.FindName("TargetWindow");
+                    if (list.Items.Count == 0 || !target.IsEnabled) return;
+                    fixture.Refresh();
+                    string fixturePath = ProcessNetwork.ImagePath(fixture.Id);
+                    var first = list.Items.OfType<AppCandidate>().Single(app => String.Equals(app.MainPath, fixturePath, StringComparison.OrdinalIgnoreCase));
+                    var search = (TextBox)picker.FindName("SearchText");
+                    search.Text = "there-is-no-such-program-" + Guid.NewGuid().ToString("N");
+                    Check(list.Items.Count == 0, "search excludes unmatched processes");
+                    search.Text = "窗口识别测试";
+                    Check(list.Items.Count == 1 && list.Items[0] == first, "find fixture by visible window title");
+                    timer.Stop();
+                    if (drag) await DragToWindow(picker, target, fixture);
+                    else list.SelectedItem = first;
+                    Check(list.SelectedItem == first, "select exact app (rather than using the visible window title as an executable)");
+                    Check(((Button)picker.FindName("Confirm")).IsEnabled, "valid result enables confirmation");
+                    Check(((ItemsControl)picker.FindName("PreviewPrograms")).Items.Count == first.Programs.Length, "matched files are previewed before adding");
+                    if (drag)
+                    {
+                        var steam = list.Items.OfType<AppCandidate>().FirstOrDefault(app => app.Name == "Steam" && app.Programs.Length > 1);
+                        if (steam != null)
+                        {
+                            search.Text = "Steam";
+                            list.SelectedItem = steam;
+                            Check(((ItemsControl)picker.FindName("PreviewPrograms")).Items.Count == steam.Programs.Length, "multiple Steam program files are visible in the preview");
+                            Check(!((TextBlock)picker.FindName("TargetHint")).Text.StartsWith("已识别", StringComparison.Ordinal), "manual selection clears old crosshair feedback");
+                            Capture(picker, "02-steam-app.png");
+                            search.Text = "窗口识别测试";
+                            list.SelectedItem = first;
+                        }
+                        Capture(picker, "02-picker.png");
+                    }
+                    ((Button)picker.FindName("Confirm")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                }
+                catch (Exception ex)
+                {
+                    timer.Stop();
+                    error = ex;
+                    if (picker != null) picker.Close();
+                }
+            };
+            timer.Start();
+            ((Button)main.FindName("AddProgram")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            timer.Stop();
+            if (error != null) throw error;
+            await Task.Delay(160);
+        }
+
+        private static async Task DragToWindow(Window picker, Button target, Process fixture)
+        {
+            var start = target.PointToScreen(new Point(target.ActualWidth / 2, target.ActualHeight / 2));
+            WindowRect rectangle;
+            Check(GetWindowRect(fixture.MainWindowHandle, out rectangle), "controlled fixture has native screen bounds");
+            int x = (rectangle.Left + rectangle.Right) / 2;
+            int y = (rectangle.Top + rectangle.Bottom) / 2;
+            AppWindow hit = ApplicationDiscovery.AtPoint(x, y, Launcher.ExePath);
+            Check(hit != null && hit.Title == "双栈窗口识别测试", "window hit resolves the controlled window under the cursor");
+            AppWindow buttonWindow = ApplicationDiscovery.AtPoint((int)start.X, (int)start.Y, "");
+            Check(buttonWindow != null && buttonWindow.Path == Launcher.ExePath, "drag starts on our picker window");
+            ScreenPosition original;
+            Check(GetCursorPos(out original), "remember user cursor");
+            bool pressed = false;
+            try
+            {
+                picker.Activate();
+                Check(SetCursorPos((int)start.X, (int)start.Y), "move to own crosshair button");
+                await Task.Delay(80);
+                mouse_event(2, 0, 0, 0, UIntPtr.Zero);
+                pressed = true;
+                await Task.Delay(110);
+                Check(target.IsMouseCaptured, "drag button captures the mouse");
+                Check(SetCursorPos(x, y), "drag to the controlled fixture window");
+                await Task.Delay(80);
+                mouse_event(4, 0, 0, 0, UIntPtr.Zero);
+                pressed = false;
+                await Task.Delay(180);
+                Check(!target.IsMouseCaptured, "drag releases capture");
+                Check(((TextBlock)picker.FindName("TargetHint")).Text.StartsWith("已识别", StringComparison.Ordinal), "drag reports the found app");
+            }
+            finally
+            {
+                if (pressed) mouse_event(4, 0, 0, 0, UIntPtr.Zero);
+                SetCursorPos(original.X, original.Y);
+            }
+        }
+
+        private static async Task CheckDetails(Window main, string path)
+        {
+            Exception error = null;
+            var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(100) };
+            timer.Tick += (sender, args) =>
+            {
+                timer.Stop();
+                var dialog = main.OwnedWindows.OfType<Window>().Single(window => window.IsVisible);
+                try
+                {
+                    Check(ChildControls<TextBox>(dialog).Any(input => input.Text == path && input.IsReadOnly), "full executable path is visible and copyable in details");
+                    Capture(dialog, "04-details.png");
+                }
+                catch (Exception ex) { error = ex; }
+                finally { dialog.Close(); }
+            };
+            timer.Start();
+            ChildControls<Button>(main).Single(button => button.Name == "RuleDetails").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            timer.Stop();
+            if (error != null) throw error;
+            await Task.Delay(50);
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct WindowRect { public int Left, Top, Right, Bottom; }
+        [StructLayout(LayoutKind.Sequential)]
+        private struct ScreenPosition { public int X, Y; }
+        [DllImport("user32.dll", ExactSpelling = true)]
+        private static extern bool GetWindowRect(IntPtr window, out WindowRect rectangle);
+        [DllImport("user32.dll", ExactSpelling = true)]
+        private static extern bool GetCursorPos(out ScreenPosition point);
+        [DllImport("user32.dll", ExactSpelling = true)]
+        private static extern bool SetCursorPos(int x, int y);
+        [DllImport("user32.dll", ExactSpelling = true)]
+        private static extern void mouse_event(uint flags, uint dx, uint dy, uint buttons, UIntPtr extra);
+
+        private static IEnumerable<T> ChildControls<T>(DependencyObject root) where T : DependencyObject
+        {
+            for (int i = 0; i < VisualTreeHelper.GetChildrenCount(root); i++)
+            {
+                var child = VisualTreeHelper.GetChild(root, i);
+                if (child is T) yield return (T)child;
+                foreach (T nested in ChildControls<T>(child)) yield return nested;
+            }
+        }
+
+        private static void Capture(Window window, string file)
+        {
+            window.UpdateLayout();
+            var content = (FrameworkElement)HwndSource.FromHwnd(new WindowInteropHelper(window).Handle).RootVisual;
+            var bounds = new VisualBrush(content) { Stretch = Stretch.None, AlignmentX = AlignmentX.Left, AlignmentY = AlignmentY.Top };
+            var visual = new DrawingVisual();
+            using (var draw = visual.RenderOpen())
+            {
+                var rect = new Rect(0, 0, content.ActualWidth, content.ActualHeight);
+                draw.DrawRectangle(window.Background, null, rect);
+                draw.DrawRectangle(bounds, null, rect);
+            }
+            var bitmap = new RenderTargetBitmap((int)Math.Ceiling(content.ActualWidth), (int)Math.Ceiling(content.ActualHeight), 96, 96, PixelFormats.Pbgra32);
+            bitmap.Render(visual);
+            var png = new PngBitmapEncoder();
+            png.Frames.Add(BitmapFrame.Create(bitmap));
+            using (var stream = File.Create(Path.Combine(Output, file))) png.Save(stream);
+        }
+
+        private static void LiveWfp(TextWriter log)
+        {
+            using (var identity = WindowsIdentity.GetCurrent())
+                Check(new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator), "WFP integration requires administrator");
+
+            string target = Path.Combine(Output, "WfpTarget.exe");
+            string control = Path.Combine(Output, "WfpControl.exe");
+            File.Copy(Launcher.ExePath, target, true);
+            File.Copy(Launcher.ExePath, control, true);
+            var ipv4 = new TcpListener(IPAddress.Loopback, 0);
+            var ipv6 = new TcpListener(IPAddress.IPv6Loopback, 0);
+            try
+            {
+                ipv4.Start();
+                ipv6.Start();
+                int port4 = ((IPEndPoint)ipv4.LocalEndpoint).Port;
+                int port6 = ((IPEndPoint)ipv6.LocalEndpoint).Port;
+                int pass = 0;
+                int deny = 13;
+                CheckWire(target, "127.0.0.1", port4, false, pass);
+                CheckWire(target, "::1", port6, false, pass);
+                CheckWire(target, "::ffff:127.0.0.1", port4, true, pass);
+                Report(log, "PASS baseline native IPv4, native IPv6, and dual-mode mapped IPv4");
+
+                var rules = new Dictionary<string, Family>(StringComparer.OrdinalIgnoreCase);
+                using (var session = new WfpSession(Guid.NewGuid(), true))
+                {
+                    rules[target] = Family.IPv4;
+                    session.Apply(rules);
+                    CheckWire(target, "127.0.0.1", port4, false, pass);
+                    CheckWire(target, "::1", port6, false, deny);
+                    CheckWire(target, "::ffff:127.0.0.1", port4, true, pass);
+                    CheckWire(control, "::1", port6, false, pass);
+                    Report(log, "PASS Only IPv4 and process isolation");
+
+                    rules[target] = Family.IPv6;
+                    session.Apply(rules);
+                    CheckWire(target, "127.0.0.1", port4, false, deny);
+                    CheckWire(target, "::1", port6, false, pass);
+                    CheckWire(target, "::ffff:127.0.0.1", port4, true, deny);
+                    CheckWire(control, "127.0.0.1", port4, false, pass);
+                    Report(log, "PASS Atomic switch to Only IPv6 and process isolation");
+
+                    rules[target] = Family.Any;
+                    Expect<ArgumentOutOfRangeException>(() => session.Apply(rules), "invalid new rule aborts transaction");
+                    CheckWire(target, "127.0.0.1", port4, false, deny);
+                    rules.Clear();
+                    session.Apply(rules);
+                    CheckWire(target, "127.0.0.1", port4, false, pass);
+                    rules[target] = Family.IPv6;
+                    session.Apply(rules);
+                }
+                CheckWire(target, "127.0.0.1", port4, false, pass);
+                Report(log, "PASS failed transaction rollback, rule removal and session cleanup");
+
+                using (var session = new WfpSession(Guid.NewGuid(), false))
+                {
+                    session.Apply(rules);
+                    session.Apply(rules);
+                    CheckWire(target, "127.0.0.1", port4, false, pass);
+                    CheckWire(target, "::ffff:127.0.0.1", port4, true, pass);
+                    Report(log, "PASS product loopback exception and session health query");
+
+                    const string probe4 = "223.5.5.5";
+                    const string probe6 = "2400:3200::1";
+                    var live4 = NetworkProbe.Connect(IPAddress.Parse(probe4), 443, 2300);
+                    var live6 = NetworkProbe.Connect(IPAddress.Parse(probe6), 443, 2300);
+                    Task.WaitAll(live4, live6);
+                    if (!live4.Result.HasValue || !live6.Result.HasValue) Report(log, "SKIP public dual-stack probes unavailable");
+                    else
+                    {
+                        CheckWire(target, probe4, 443, false, deny);
+                        CheckWire(target, probe6, 443, false, pass);
+                        CheckWire(control, probe4, 443, false, pass);
+                        rules[target] = Family.IPv4;
+                        session.Apply(rules);
+                        CheckWire(target, probe4, 443, false, pass);
+                        CheckWire(target, probe6, 443, false, deny);
+                        CheckWire(control, probe6, 443, false, pass);
+                        Report(log, "PASS selected-only outbound IPv4/IPv6 on public endpoints with product settings");
+                    }
+                }
+            }
+            finally
+            {
+                ipv4.Stop();
+                ipv6.Stop();
+                File.Delete(target);
+                File.Delete(control);
+            }
+        }
+
+        private static void CheckWire(string program, string ip, int port, bool dual, int expected)
+        {
+            var request = new ProcessStartInfo(program, "--wire " + ip + " " + port + (dual ? " dual" : " native"))
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+            };
+            using (var process = Process.Start(request))
+            {
+                if (!process.WaitForExit(6000))
+                {
+                    process.Kill();
+                    process.WaitForExit();
+                    throw new TimeoutException("Wire client timeout");
+                }
+                Check(process.ExitCode == expected, Path.GetFileName(program) + " " + ip + " exit " + process.ExitCode + " expected " + expected);
+            }
+        }
+
+        private static int Wire(string address, string port, string mode)
+        {
+            var ip = IPAddress.Parse(address);
+            using (var socket = new Socket(ip.AddressFamily, SocketType.Stream, ProtocolType.Tcp))
+            {
+                try
+                {
+                    if (mode == "dual") socket.DualMode = true;
+                    socket.Connect(ip, Int32.Parse(port));
+                    return 0;
+                }
+                catch (SocketException ex) { return ex.SocketErrorCode == SocketError.AccessDenied ? 13 : ex.ErrorCode; }
+            }
+        }
+
+        private static void Expect<T>(System.Action act, string message) where T : Exception
+        {
+            try { act(); }
+            catch (T) { return; }
+            throw new InvalidOperationException("Expected " + typeof(T).Name + " from " + message);
+        }
+
+        private static void Check(bool condition, string message)
+        {
+            if (!condition) throw new InvalidOperationException(message);
+        }
+
+        private static string Format(IEnumerable<int?> samples)
+        {
+            return String.Join(", ", samples.Select(ms => ms.HasValue ? ms + " ms" : "unreachable"));
+        }
+
+        private static void Report(TextWriter log, string text)
+        {
+            log.WriteLine(text);
+            Console.WriteLine(text);
+        }
+    }
+}

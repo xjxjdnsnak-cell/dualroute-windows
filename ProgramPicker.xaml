@@ -1,0 +1,155 @@
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="添加应用 · 双栈" Width="880" Height="590" MinWidth="690" MinHeight="420"
+        WindowStartupLocation="CenterOwner" ShowInTaskbar="False" Background="{StaticResource Canvas}" Foreground="{StaticResource Ink}"
+        FontFamily="Segoe UI, Microsoft YaHei UI" FontSize="13" UseLayoutRounding="True" TextOptions.TextFormattingMode="Display">
+    <Window.Resources>
+        <Style x:Key="ViewTab" TargetType="RadioButton">
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="Foreground" Value="{StaticResource Muted}" />
+            <Setter Property="Padding" Value="12,6" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="RadioButton">
+                        <Border x:Name="Tab" CornerRadius="7" BorderThickness="1" BorderBrush="Transparent" Background="{TemplateBinding Background}" Padding="{TemplateBinding Padding}">
+                            <ContentPresenter />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Tab" Property="Background" Value="#203140" /></Trigger>
+                            <Trigger Property="IsChecked" Value="True">
+                                <Setter TargetName="Tab" Property="Background" Value="#24413F" />
+                                <Setter Property="Foreground" Value="{StaticResource Mint}" />
+                            </Trigger>
+                            <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Tab" Property="BorderBrush" Value="{StaticResource Mint}" /></Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </Window.Resources>
+    <Grid Margin="23,17,23,16">
+        <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+        <DockPanel Margin="0,0,0,13">
+            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                <Button x:Name="TargetWindow" MinHeight="35" Margin="0,0,8,0" Foreground="{StaticResource Mint}" BorderBrush="#3B675E"
+                        Cursor="Cross" AutomationProperties.Name="拖到目标窗口" ToolTip="按住按钮，把准星拖到要管理的窗口上，然后松开。">
+                    <StackPanel Orientation="Horizontal">
+                        <Path Data="M 7,0 V 4 M 7,10 V 14 M 0,7 H 4 M 10,7 H 14 M 3,7 A 4,4 0 1 0 11,7 A 4,4 0 1 0 3,7"
+                              Stroke="{StaticResource Mint}" StrokeThickness="1.25" VerticalAlignment="Center" Margin="0,0,7,0" />
+                        <TextBlock Text="拖到窗口" />
+                    </StackPanel>
+                </Button>
+                <Button x:Name="Browse" Content="浏览 .exe…" />
+            </StackPanel>
+            <TextBlock Text="选择应用" FontSize="23" FontWeight="SemiBold" VerticalAlignment="Center" />
+        </DockPanel>
+
+        <Grid Grid.Row="1" Margin="0,0,0,11">
+            <TextBox x:Name="SearchText" MinHeight="36" Padding="16,3,6,3" AutomationProperties.Name="搜索应用名称、窗口标题或程序文件" />
+            <Path Margin="11,0,0,0" Data="M 10,6 A 4,4 0 1 0 2,6 A 4,4 0 1 0 10,6 M 9,9 L 14,14" Stroke="{StaticResource Quiet}"
+                  StrokeThickness="1.35" VerticalAlignment="Center" HorizontalAlignment="Left" IsHitTestVisible="False" />
+            <TextBlock x:Name="SearchPlaceholder" Text="搜索应用名称或窗口标题" IsHitTestVisible="False" Margin="33,0,0,0" VerticalAlignment="Center" Foreground="{StaticResource Quiet}" />
+        </Grid>
+
+        <Grid Grid.Row="2">
+            <Grid.ColumnDefinitions><ColumnDefinition Width="1.32*"/><ColumnDefinition Width="12"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+            <Border Background="{StaticResource Panel}" BorderThickness="1" BorderBrush="{StaticResource Line}" CornerRadius="10">
+                <Grid>
+                    <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
+                    <Border BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1" Padding="8,7">
+                        <StackPanel Orientation="Horizontal">
+                            <RadioButton x:Name="WindowApps" GroupName="AppView" IsChecked="True" Content="窗口应用" Style="{StaticResource ViewTab}" Margin="0,0,4,0" />
+                            <RadioButton x:Name="BackgroundApps" GroupName="AppView" Content="后台应用" Style="{StaticResource ViewTab}" />
+                        </StackPanel>
+                    </Border>
+                    <Grid Grid.Row="1" Margin="5,4,5,5">
+                        <ListBox x:Name="Programs" Background="Transparent" BorderThickness="0" Foreground="{StaticResource Ink}" ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                                 VirtualizingPanel.VirtualizationMode="Recycling" AutomationProperties.Name="可选应用">
+                            <ListBox.ItemContainerStyle>
+                                <Style TargetType="ListBoxItem">
+                                    <Setter Property="Padding" Value="9,8" />
+                                    <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                                    <Setter Property="Template">
+                                        <Setter.Value>
+                                            <ControlTemplate TargetType="ListBoxItem">
+                                                <Border x:Name="Highlight" Background="Transparent" BorderBrush="Transparent" BorderThickness="1" Padding="{TemplateBinding Padding}" CornerRadius="7" Margin="0,0,0,2">
+                                                    <ContentPresenter />
+                                                </Border>
+                                                <ControlTemplate.Triggers>
+                                                    <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Highlight" Property="Background" Value="#243548" /></Trigger>
+                                                    <Trigger Property="IsSelected" Value="True">
+                                                        <Setter TargetName="Highlight" Property="Background" Value="#233E3D" />
+                                                        <Setter TargetName="Highlight" Property="BorderBrush" Value="#3E635E" />
+                                                    </Trigger>
+                                                    <Trigger Property="IsKeyboardFocusWithin" Value="True"><Setter TargetName="Highlight" Property="BorderBrush" Value="{StaticResource Mint}" /></Trigger>
+                                                </ControlTemplate.Triggers>
+                                            </ControlTemplate>
+                                        </Setter.Value>
+                                    </Setter>
+                                </Style>
+                            </ListBox.ItemContainerStyle>
+                            <ListBox.ItemTemplate>
+                                <DataTemplate>
+                                    <Grid>
+                                        <Grid.ColumnDefinitions><ColumnDefinition Width="45"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                                        <Border Width="34" Height="34" Background="#293A4D" CornerRadius="8" HorizontalAlignment="Left" VerticalAlignment="Center">
+                                            <Grid>
+                                                <TextBlock Text="{Binding Initial}" Foreground="{StaticResource Muted}" FontSize="15" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center">
+                                                    <TextBlock.Style><Style TargetType="TextBlock"><Setter Property="Visibility" Value="Collapsed" /><Style.Triggers><DataTrigger Binding="{Binding Icon}" Value="{x:Null}"><Setter Property="Visibility" Value="Visible" /></DataTrigger></Style.Triggers></Style></TextBlock.Style>
+                                                </TextBlock>
+                                                <Image Source="{Binding Icon}" Width="24" Height="24" />
+                                            </Grid>
+                                        </Border>
+                                        <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                                            <TextBlock Text="{Binding Name}" FontSize="14" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                                            <TextBlock Text="{Binding Subtitle}" Foreground="{StaticResource Quiet}" FontSize="11.5" Margin="0,3,0,0" TextTrimming="CharacterEllipsis" />
+                                        </StackPanel>
+                                    </Grid>
+                                </DataTemplate>
+                            </ListBox.ItemTemplate>
+                        </ListBox>
+                        <TextBlock x:Name="NoResults" Text="正在读取应用…" Foreground="{StaticResource Muted}" HorizontalAlignment="Center" VerticalAlignment="Center" TextAlignment="Center" TextWrapping="Wrap" Margin="14" />
+                    </Grid>
+                </Grid>
+            </Border>
+
+            <Border Grid.Column="2" Background="#161F2B" BorderThickness="1" BorderBrush="{StaticResource Line}" CornerRadius="10">
+                <Grid>
+                    <TextBlock x:Name="SelectHint" Text="选中一个应用，就能看到它的程序文件。" Foreground="{StaticResource Quiet}" TextWrapping="Wrap"
+                               TextAlignment="Center" VerticalAlignment="Center" HorizontalAlignment="Center" Margin="16" />
+                    <ScrollViewer x:Name="AppPreview" Visibility="Collapsed" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                        <StackPanel Margin="14,15,14,11">
+                            <TextBlock x:Name="PreviewName" Foreground="{StaticResource Ink}" FontSize="19" FontWeight="SemiBold" TextWrapping="Wrap" />
+                            <TextBlock x:Name="PreviewTitle" Foreground="{StaticResource Muted}" FontSize="12" TextWrapping="Wrap" MaxHeight="52" TextTrimming="CharacterEllipsis" Margin="0,4,0,0" />
+                            <Border BorderBrush="{StaticResource Line}" BorderThickness="0,1,0,0" Margin="0,13,0,8" />
+                            <TextBlock Text="规则将匹配的程序文件" Foreground="{StaticResource Muted}" FontWeight="SemiBold" FontSize="12" Margin="0,0,0,8" />
+                            <ItemsControl x:Name="PreviewPrograms">
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate>
+                                        <Border Background="#202D3B" CornerRadius="6" Padding="8,6" Margin="0,0,0,5" ToolTip="{Binding Path}">
+                                            <StackPanel>
+                                                <TextBlock Text="{Binding Label}" FontSize="12" TextTrimming="CharacterEllipsis" />
+                                                <TextBlock Text="{Binding Connections}" Foreground="{StaticResource Quiet}" FontSize="11" Margin="0,2,0,0" />
+                                            </StackPanel>
+                                        </Border>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                        </StackPanel>
+                    </ScrollViewer>
+                </Grid>
+            </Border>
+        </Grid>
+
+        <Grid Grid.Row="3" Margin="0,12,0,0">
+            <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+            <TextBlock x:Name="TargetHint" Text="也可以把准星拖到要管理的窗口。" Foreground="{StaticResource Quiet}" VerticalAlignment="Center" TextWrapping="Wrap"
+                       Margin="0,0,12,0" AutomationProperties.LiveSetting="Polite" />
+            <StackPanel Grid.Column="1" Orientation="Horizontal">
+                <Button Content="取消" IsCancel="True" Margin="0,0,8,0" MinWidth="76" />
+                <Button x:Name="Confirm" Content="添加应用" Style="{StaticResource PrimaryButton}" IsDefault="True" IsEnabled="False" MinWidth="96" />
+            </StackPanel>
+        </Grid>
+    </Grid>
+</Window>
