@@ -102,7 +102,7 @@ namespace DualRoute
 
     internal sealed class MainWindow
     {
-        private const string DefaultNotice = "规则用于新建出站连接。暂停或退出会撤销规则。";
+        private const string DefaultNotice = "切换协议可能中断原有传输。暂停或退出会撤销规则。";
         private readonly ProfileStore store;
         private readonly bool elevated;
         private readonly DispatcherTimer probeTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(30) };
@@ -263,10 +263,10 @@ namespace DualRoute
                 if (availablePath == null) row.ShowEffective("找不到文件", "应用可能已更新或迁移，请从新窗口重新添加。", warn, neutralBadge);
                 else if (row.Selected == Mode.Windows) row.ShowEffective("跟随 Windows", row.PolicyHelp, muted, neutralBadge);
                 else if (session == null) row.ShowEffective("未启用", "点击启用规则后，此策略才会生效。", muted, neutralBadge);
-                else if (family == Family.IPv4) row.ShowEffective("仅 IPv4", "当前阻止新的 IPv6 出站连接，保留本机回环。", mint, greenBadge);
-                else if (family == Family.IPv6) row.ShowEffective("仅 IPv6", "当前阻止新的 IPv4 出站连接，保留本机回环。", lilac, purpleBadge);
+                else if (family == Family.IPv4) row.ShowEffective("仅 IPv4", "阻止 IPv6 出站连接。已建立的连接在下一次收发时复查，保留本机回环。", mint, greenBadge);
+                else if (family == Family.IPv6) row.ShowEffective("仅 IPv6", "阻止 IPv4 出站连接。已建立的连接在下一次收发时复查，保留本机回环。", lilac, purpleBadge);
                 else if (snapshot == null) row.ShowEffective("等待探测", "探测结束前跟随 Windows。", muted, neutralBadge);
-                else row.ShowEffective("探测回退", "两种协议的探测点均未连通，当前跟随 Windows。", warn, neutralBadge);
+                else row.ShowEffective("跟随 Windows", "两种协议的探测点均未连通，当前允许两种协议。", warn, neutralBadge);
             }
 
             bool active = session != null;
@@ -463,7 +463,7 @@ namespace DualRoute
         {
             string policies = String.Join("\n\n", PolicyChoice.All.Select(choice => choice.Label + "\n" + choice.Help));
             MessageBox.Show(Window, policies + "\n\n规则会应用到该应用列出的程序文件。目标只提供另一种协议时，连接可能失败。" +
-                "切换策略后可让目标软件重新连接，并查看列表中的 TCP 连接数。", "双栈 · 策略说明", MessageBoxButton.OK, MessageBoxImage.Information);
+                "切换协议时，已有出站连接在下一次收发时接受复查。被阻止的传输可能需要重新连接。列表也会统计空闲和入站 TCP 连接。", "双栈 · 策略说明", MessageBoxButton.OK, MessageBoxImage.Information);
         }
     }
 }

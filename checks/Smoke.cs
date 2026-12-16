@@ -72,6 +72,12 @@ namespace DualRoute
             Check(Policy.Select(Mode.Windows, dual, Family.IPv4) == Family.Any, "follow Windows");
             Report(log, "PASS 13 policy assertions");
 
+            var exclusions = WfpSession.AppConditions(IntPtr.Zero, false)
+                .Single(condition => condition.Match == Native.Match.FlagsNoneSet).Value.Data.ToInt64();
+            Check((exclusions & 4) == 0, "established outbound flows must be checked on ALE reauthorization");
+            Check((exclusions & Native.IsLoopback) != 0, "loopback remains exempt from the app policy");
+            Report(log, "PASS filter conditions cover reauthorization and exempt loopback");
+
             string settings = Path.Combine(Output, "profiles-" + Guid.NewGuid().ToString("N") + ".xml");
             var store = new ProfileStore(settings);
             try
@@ -437,6 +443,8 @@ namespace DualRoute
             using (var identity = WindowsIdentity.GetCurrent())
                 Check(new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator), "WFP integration requires administrator");
 
+            CheckEstablishedFlows(log);
+
             string target = Path.Combine(Output, "WfpTarget.exe");
             string control = Path.Combine(Output, "WfpControl.exe");
             File.Copy(Launcher.ExePath, target, true);
@@ -521,6 +529,78 @@ namespace DualRoute
                 ipv6.Stop();
                 File.Delete(target);
                 File.Delete(control);
+            }
+        }
+
+        private static void CheckEstablishedFlows(TextWriter log)
+        {
+            var rules = new Dictionary<string, Family>(StringComparer.OrdinalIgnoreCase);
+            using (var session = new WfpSession(Guid.NewGuid(), true))
+            using (var ipv4 = new TestConnection(IPAddress.Loopback))
+            using (var ipv6 = new TestConnection(IPAddress.IPv6Loopback))
+            {
+                Check(ipv4.Transfers() && ipv6.Transfers(), "test process uses both TCP families before activation");
+                rules[Launcher.ExePath] = Family.IPv6;
+                session.Apply(rules);
+                Check(ipv6.Transfers(), "existing IPv6 connection survives IPv6 selection");
+                Check(!ipv4.Transfers(), "existing IPv4 connection still transfers data under IPv6-only policy");
+                Report(log, "PASS activating IPv6 blocks data on existing IPv4 while preserving IPv6");
+
+                rules[Launcher.ExePath] = Family.IPv4;
+                session.Apply(rules);
+                using (var fresh4 = new TestConnection(IPAddress.Loopback))
+                {
+                    Check(fresh4.Transfers(), "new IPv4 connection works after switching");
+                    Check(!ipv6.Transfers(), "existing IPv6 connection still transfers data after switching to IPv4");
+                    Report(log, "PASS switching to IPv4 blocks data on existing IPv6 while allowing new IPv4");
+                }
+            }
+        }
+
+        // Exercise payload delivery, not the socket's cached Connected flag or a local send buffer.
+        private sealed class TestConnection : IDisposable
+        {
+            private readonly Socket client;
+            private readonly Socket server;
+
+            public TestConnection(IPAddress address)
+            {
+                var listener = new TcpListener(address, 0);
+                client = new Socket(address.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
+                try
+                {
+                    listener.Start();
+                    client.Connect(listener.LocalEndpoint);
+                    server = listener.AcceptSocket();
+                    client.SendTimeout = server.ReceiveTimeout = 2000;
+                }
+                catch
+                {
+                    Dispose();
+                    throw;
+                }
+                finally { listener.Stop(); }
+            }
+
+            public bool Transfers()
+            {
+                try
+                {
+                    var data = new byte[1];
+                    return client.Send(new byte[] { 42 }) == 1 && server.Receive(data) == 1 && data[0] == 42;
+                }
+                catch (SocketException ex)
+                {
+                    if (ex.SocketErrorCode == SocketError.ConnectionReset || ex.SocketErrorCode == SocketError.ConnectionAborted
+                        || ex.SocketErrorCode == SocketError.AccessDenied || ex.SocketErrorCode == SocketError.TimedOut) return false;
+                    throw;
+                }
+            }
+
+            public void Dispose()
+            {
+                if (server != null) server.Dispose();
+                client.Dispose();
             }
         }
 

@@ -95,7 +95,7 @@
                         <TextBlock Text="应用" Style="{StaticResource TableHeader}" />
                         <TextBlock Grid.Column="1" Text="策略" Style="{StaticResource TableHeader}" />
                         <TextBlock Grid.Column="2" Text="当前规则" Style="{StaticResource TableHeader}" />
-                        <TextBlock Grid.Column="3" Text="已连接 TCP" Style="{StaticResource TableHeader}" ToolTip="每 3 秒读取该程序已建立的 TCP 连接，本机回环除外。" />
+                        <TextBlock Grid.Column="3" Text="已连接 TCP" Style="{StaticResource TableHeader}" ToolTip="每 3 秒统计一次，包括空闲和入站连接，不含本机回环。连接数不能反映实时传输量。" />
                     </Grid>
                     <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
                         <ItemsControl x:Name="RuleList">
@@ -152,7 +152,7 @@
 
         <Grid Grid.Row="3" Margin="1,12,1,0">
             <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-            <TextBlock x:Name="Notice" Text="规则用于新建出站连接。暂停或退出会撤销规则。" Foreground="{StaticResource Quiet}" TextWrapping="Wrap" VerticalAlignment="Center" AutomationProperties.LiveSetting="Polite" />
+            <TextBlock x:Name="Notice" Text="切换协议可能中断原有传输。暂停或退出会撤销规则。" Foreground="{StaticResource Quiet}" TextWrapping="Wrap" VerticalAlignment="Center" AutomationProperties.LiveSetting="Polite" />
             <Button x:Name="HelpButton" Grid.Column="1" Content="策略说明" Style="{StaticResource QuietButton}" Margin="8,0,0,0" />
         </Grid>
     </Grid>
