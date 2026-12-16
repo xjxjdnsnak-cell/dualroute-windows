@@ -8,6 +8,8 @@ using System.Linq;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Data;
+using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
@@ -15,13 +17,65 @@ using Ellipse = System.Windows.Shapes.Ellipse;
 
 namespace DualRoute
 {
-    internal sealed class RuleRow : INotifyPropertyChanged
+    internal class TcpDisplay : INotifyPropertyChanged
+    {
+        protected int? Count4 { get; private set; }
+        protected int? Count6 { get; private set; }
+        public string Tcp4 { get { return Count4.HasValue ? Count4.ToString() : "—"; } }
+        public string Tcp6 { get { return Count6.HasValue ? Count6.ToString() : "—"; } }
+        public event PropertyChangedEventHandler PropertyChanged;
+
+        protected void SetCounts(int? ipv4, int? ipv6)
+        {
+            if (Count4 == ipv4 && Count6 == ipv6) return;
+            Count4 = ipv4;
+            Count6 = ipv6;
+            Notify("Tcp4", "Tcp6");
+        }
+
+        protected void Notify(params string[] names)
+        {
+            var notify = PropertyChanged;
+            if (notify == null) return;
+            foreach (string name in names) notify(this, new PropertyChangedEventArgs(name));
+        }
+    }
+
+    internal sealed class RuleFile : TcpDisplay
+    {
+        public string Path { get; private set; }
+        public string Label { get; private set; }
+        public Visibility Missing { get; private set; }
+
+        public RuleFile(string path, int index)
+        {
+            Path = path;
+            Label = System.IO.Path.GetFileName(path) + (index == 0 ? "  ·  主程序" : "  ·  辅助程序");
+            Missing = Visibility.Collapsed;
+        }
+
+        public void ShowMissing(bool missing)
+        {
+            Visibility value = missing ? Visibility.Visible : Visibility.Collapsed;
+            if (Missing == value) return;
+            Missing = value;
+            Notify("Missing");
+        }
+
+        public void ShowTcp(ProcessNetwork.TcpCounts counts)
+        {
+            if (counts == null) SetCounts(null, null);
+            else SetCounts(counts.V4, counts.V6);
+        }
+    }
+
+    internal sealed class RuleRow : TcpDisplay
     {
         public Profile Profile { get; private set; }
         public Family AppliedFamily { get; set; }
         public string Path { get { return Profile.Path; } }
         public string Name { get; private set; }
-        public string DetailLabel { get { return "查看 " + Profile.ProgramPaths.Count + " 个程序文件" + (MissingCount == 0 ? "" : " · " + MissingCount + " 个找不到"); } }
+        public string DetailLabel { get { return Files.Length + " 个程序文件" + (MissingCount == 0 ? "" : " · " + MissingCount + " 个找不到"); } }
         public string DetailName { get { return "查看 " + Name + " 的程序文件"; } }
         private int MissingCount { get; set; }
         public Mode Selected { get { return Profile.Mode; } }
@@ -35,28 +89,41 @@ namespace DualRoute
         public Brush EffectiveBrush { get; private set; }
         public Brush EffectiveBackground { get; private set; }
         public string EffectiveHelp { get; private set; }
-        public string Tcp { get; private set; }
-
-        public event PropertyChangedEventHandler PropertyChanged;
+        public RuleFile[] Files { get; private set; }
+        public string ConnectionNote
+        {
+            get
+            {
+                if ((AppliedFamily == Family.IPv4 && Count6 > 0) || (AppliedFamily == Family.IPv6 && Count4 > 0))
+                    return "仍列出另一种协议的连接，可能是入站或空闲连接。已有出站连接会在下次收发时复查。";
+                if (Count4 > 0 && Count6 > 0 && AppliedFamily == Family.Any)
+                    return "当前未限制出站协议，应用可以同时使用 IPv4 和 IPv6。";
+                return "空闲和入站连接也会计入。连接数不代表实时流量。";
+            }
+        }
 
         public RuleRow(Profile profile)
         {
             Profile = profile;
             Name = profile.Name ?? ProgramIdentity.Read(profile.Path).Name;
             Icon = ProcessNetwork.ReadIcon(profile.Path);
-            Tcp = "—";
+            Files = profile.ProgramPaths.Select((path, index) => new RuleFile(path, index)).ToArray();
         }
 
         public void SetProfile(Profile profile)
         {
             if (Profile.Mode != profile.Mode) AppliedFamily = Family.Any;
+            if (!Profile.ProgramPaths.SequenceEqual(profile.ProgramPaths, StringComparer.OrdinalIgnoreCase))
+                Files = profile.ProgramPaths.Select((path, index) => new RuleFile(path, index)).ToArray();
             Profile = profile;
             Name = profile.Name ?? Name;
             Notify("Name", "Selected", "PolicyName", "PolicyHelp", "RemoveName", "DetailName", "DetailLabel");
         }
 
-        public void ShowMissing(int count)
+        public void ShowMissing(HashSet<string> missing)
         {
+            foreach (RuleFile file in Files) file.ShowMissing(missing.Contains(file.Path));
+            int count = Files.Count(file => file.Missing == Visibility.Visible);
             if (MissingCount == count) return;
             MissingCount = count;
             Notify("DetailLabel");
@@ -69,34 +136,32 @@ namespace DualRoute
             EffectiveHelp = tooltip;
             EffectiveBrush = ink;
             EffectiveBackground = background;
-            Notify("Effective", "EffectiveHelp", "EffectiveBrush", "EffectiveBackground");
+            Notify("Effective", "EffectiveHelp", "EffectiveBrush", "EffectiveBackground", "ConnectionNote");
         }
 
         public void ShowTcp(Dictionary<string, ProcessNetwork.TcpCounts> counts)
         {
             int v4 = 0, v6 = 0;
-            string text = "—";
-            if (counts != null)
+            bool complete = true;
+            foreach (RuleFile file in Files)
             {
-                foreach (string path in Profile.ProgramPaths)
-                {
-                    ProcessNetwork.TcpCounts entry;
-                    if (!counts.TryGetValue(path, out entry)) continue;
-                    v4 += entry.V4;
-                    v6 += entry.V6;
-                }
-                text = "v4 " + v4 + "  ·  v6 " + v6;
+                ProcessNetwork.TcpCounts entry = null;
+                if (counts != null) counts.TryGetValue(file.Path, out entry);
+                file.ShowTcp(entry);
+                if (entry == null) { complete = false; continue; }
+                v4 += entry.V4;
+                v6 += entry.V6;
             }
-            if (Tcp == text) return;
-            Tcp = text;
-            Notify("Tcp");
+            string oldNote = ConnectionNote;
+            if (complete) SetCounts(v4, v6);
+            else SetCounts(null, null);
+            if (oldNote != ConnectionNote) Notify("ConnectionNote");
         }
 
-        private void Notify(params string[] names)
+        public bool Matches(string term)
         {
-            var notify = PropertyChanged;
-            if (notify == null) return;
-            foreach (string name in names) notify(this, new PropertyChangedEventArgs(name));
+            return Name.IndexOf(term, StringComparison.CurrentCultureIgnoreCase) >= 0 ||
+                Files.Any(file => System.IO.Path.GetFileName(file.Path).IndexOf(term, StringComparison.OrdinalIgnoreCase) >= 0);
         }
     }
 
@@ -112,6 +177,8 @@ namespace DualRoute
         private readonly Button add;
         private readonly Button probeButton;
         private readonly ItemsControl ruleList;
+        private readonly TextBox search;
+        private readonly ICollectionView visibleRules;
         private readonly Brush mint, lilac, warn, muted, quiet, greenBadge, purpleBadge, neutralBadge;
         private bool readable = true;
         private bool closed;
@@ -132,7 +199,31 @@ namespace DualRoute
             add = Find<Button>("AddProgram");
             probeButton = Find<Button>("ProbeButton");
             ruleList = Find<ItemsControl>("RuleList");
-            ruleList.ItemsSource = rows;
+            search = Find<TextBox>("RuleSearch");
+            visibleRules = CollectionViewSource.GetDefaultView(rows);
+            visibleRules.Filter = item => ((RuleRow)item).Matches(search.Text.Trim());
+            ruleList.ItemsSource = visibleRules;
+            search.TextChanged += (sender, args) =>
+            {
+                visibleRules.Refresh();
+                Find<ScrollViewer>("RuleScroll").ScrollToTop();
+                UpdateRuleList();
+            };
+            Find<Button>("ClearSearch").Click += (sender, args) => { search.Clear(); search.Focus(); };
+            Window.PreviewKeyDown += (sender, args) =>
+            {
+                if (args.Key == Key.F && Keyboard.Modifiers == ModifierKeys.Control)
+                {
+                    search.Focus();
+                    search.SelectAll();
+                    args.Handled = true;
+                }
+                else if (args.Key == Key.Escape && search.IsKeyboardFocused)
+                {
+                    search.Clear();
+                    args.Handled = true;
+                }
+            };
             mint = (Brush)Window.FindResource("Mint");
             lilac = (Brush)Window.FindResource("Lilac");
             warn = (Brush)Window.FindResource("Warn");
@@ -141,6 +232,8 @@ namespace DualRoute
             greenBadge = BrushFrom("#203A37");
             purpleBadge = BrushFrom("#302D48");
             neutralBadge = BrushFrom("#263545");
+            ShowProbe("4", null);
+            ShowProbe("6", null);
 
             try { foreach (var profile in store.Load()) rows.Add(new RuleRow(profile)); }
             catch (Exception ex)
@@ -255,8 +348,7 @@ namespace DualRoute
             foreach (var row in rows)
             {
                 Family family = Family.Any;
-                int missingCount = row.Profile.ProgramPaths.Count(missing.Contains);
-                row.ShowMissing(missingCount);
+                row.ShowMissing(missing);
                 string availablePath = row.Profile.ProgramPaths.FirstOrDefault(path => !missing.Contains(path));
                 if (availablePath != null && decisions != null) decisions.TryGetValue(availablePath, out family);
                 row.AppliedFamily = family;
@@ -272,13 +364,23 @@ namespace DualRoute
             bool active = session != null;
             Find<TextBlock>("StateLabel").Text = active ? "规则已启用" : "已暂停";
             Find<Ellipse>("StateDot").Fill = active ? mint : quiet;
-            toggle.Content = active ? "暂停规则" : "启用规则";
+            Find<TextBlock>("ToggleLabel").Text = active ? "暂停规则" : "启用规则";
             toggle.Style = (Style)Window.FindResource(active ? typeof(Button) : (object)"PrimaryButton");
             toggle.IsEnabled = readable && (active || rows.Any(row => row.Selected != Mode.Windows && row.Profile.ProgramPaths.Any(path => !missing.Contains(path))));
             toggle.ToolTip = toggle.IsEnabled ? "启用需要管理员权限。暂停会撤销已启用的规则。" : "先添加应用并选择一项联网策略。";
             add.IsEnabled = readable;
+            UpdateRuleList();
+        }
+
+        private void UpdateRuleList()
+        {
+            bool filtering = search.Text.Trim().Length != 0;
             Find<FrameworkElement>("EmptyRules").Visibility = rows.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
-            Find<TextBlock>("RuleCount").Text = rows.Count + " 个应用";
+            Find<FrameworkElement>("NoMatches").Visibility = rows.Count > 0 && visibleRules.IsEmpty ? Visibility.Visible : Visibility.Collapsed;
+            Find<FrameworkElement>("RuleTable").Visibility = visibleRules.IsEmpty ? Visibility.Collapsed : Visibility.Visible;
+            Find<TextBlock>("RuleCount").Text = filtering ? ruleList.Items.Count + " / " + rows.Count : rows.Count.ToString();
+            Find<Button>("ClearSearch").Visibility = search.Text.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
+            Find<TextBlock>("SearchHint").Visibility = search.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
         }
 
         internal static Dictionary<string, Family> ChooseRules(IEnumerable<RuleRow> rows, ProbeSnapshot snapshot, HashSet<string> missing)
@@ -306,8 +408,8 @@ namespace DualRoute
             {
                 snapshot = await NetworkProbe.Measure();
                 if (closed) return;
-                ShowProbe("4", snapshot.Samples4, mint);
-                ShowProbe("6", snapshot.Samples6, lilac);
+                ShowProbe("4", snapshot.Samples4);
+                ShowProbe("6", snapshot.Samples6);
                 Find<TextBlock>("ProbeTime").Text = "上次探测 " + snapshot.Time.ToString("HH:mm:ss");
                 Reconcile();
             }
@@ -315,8 +417,8 @@ namespace DualRoute
             {
                 if (closed) return;
                 snapshot = null;
-                ShowProbe("4", new int?[0], mint);
-                ShowProbe("6", new int?[0], lilac);
+                ShowProbe("4", new int?[0]);
+                ShowProbe("6", new int?[0]);
                 Find<TextBlock>("ProbeTime").Text = "探测失败";
                 SetNotice("无法完成网络探测。" + ex.Message, true);
                 Reconcile();
@@ -328,12 +430,26 @@ namespace DualRoute
             }
         }
 
-        private void ShowProbe(string protocol, int?[] samples, Brush accent)
+        private void ShowProbe(string protocol, int?[] samples)
         {
+            bool pending = samples == null;
+            if (pending) samples = new int?[0];
             int[] times = samples.Where(ms => ms.HasValue).Select(ms => ms.Value).ToArray();
-            Find<TextBlock>("Latency" + protocol).Text = times.Length == 0 ? "—" : Math.Round(times.Average()) + " ms";
-            Find<TextBlock>("Reach" + protocol).Text = times.Length == 0 ? "探测未通" : "连通 " + times.Length + "/" + samples.Length;
-            Find<Ellipse>("Dot" + protocol).Fill = times.Length == 0 ? quiet : accent;
+            Find<ContentControl>("Probe" + protocol).Content = new
+            {
+                Protocol = "IPv" + protocol,
+                Latency = times.Length == 0 ? "—" : Math.Round(times.Average()).ToString(),
+                Reach = pending ? "等待探测" : samples.Length == 0 ? "探测失败" : times.Length + " / " + samples.Length + " 连通",
+                Status = pending ? quiet : times.Length == 0 ? warn : (protocol == "4" ? mint : lilac),
+                Ali = SampleTime(samples, 0),
+                Cloudflare = SampleTime(samples, 1)
+            };
+        }
+
+        private static string SampleTime(int?[] samples, int index)
+        {
+            if (samples.Length <= index) return "—";
+            return samples[index].HasValue ? samples[index] + " ms" : "未连通";
         }
 
         private async Task RefreshTcp()
@@ -386,6 +502,8 @@ namespace DualRoute
                 if (!Save(updated)) return;
                 if (added != null) rows.Add(added);
                 else existing.SetProfile(profile);
+                search.Clear();
+                if (added != null) Find<ScrollViewer>("RuleScroll").ScrollToEnd();
                 SetNotice((added == null ? "已更新「" : "已添加「") + profile.Name + "」，对应 " + profile.ProgramPaths.Count
                     + " 个程序文件。" + ExistingRulesNote(alreadyConfigured), false);
                 Reconcile();
@@ -434,13 +552,7 @@ namespace DualRoute
             var details = Launcher.Load<Window>("RuleDetails.xaml");
             details.Owner = Window;
             Launcher.DarkTitlebar(details);
-            ((TextBlock)details.FindName("AppName")).Text = row.Name;
-            ((ItemsControl)details.FindName("Paths")).ItemsSource = row.Profile.ProgramPaths.Select((path, index) => new
-            {
-                Path = path,
-                Label = Path.GetFileName(path) + (index == 0 ? " · 主程序" : "") + (File.Exists(path) ? "" : " · 找不到文件"),
-            }).ToArray();
-            ((Button)details.FindName("CloseDetails")).Click += (sender, args) => details.Close();
+            details.DataContext = row;
             details.ShowDialog();
         }
 
@@ -461,9 +573,11 @@ namespace DualRoute
 
         private void ShowHelp()
         {
-            string policies = String.Join("\n\n", PolicyChoice.All.Select(choice => choice.Label + "\n" + choice.Help));
-            MessageBox.Show(Window, policies + "\n\n规则会应用到该应用列出的程序文件。目标只提供另一种协议时，连接可能失败。" +
-                "切换协议时，已有出站连接在下一次收发时接受复查。被阻止的传输可能需要重新连接。列表也会统计空闲和入站 TCP 连接。", "双栈 · 策略说明", MessageBoxButton.OK, MessageBoxImage.Information);
+            var help = Launcher.Load<Window>("PolicyHelp.xaml");
+            help.Owner = Window;
+            Launcher.DarkTitlebar(help);
+            ((ItemsControl)help.FindName("Policies")).ItemsSource = PolicyChoice.All;
+            help.ShowDialog();
         }
     }
 }
