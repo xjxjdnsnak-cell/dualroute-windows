@@ -13,7 +13,7 @@ $compile = @(
     "/reference:$wpf\PresentationCore.dll", "/reference:$wpf\PresentationFramework.dll",
     "/win32manifest:$PSScriptRoot\app.manifest", "/win32icon:$PSScriptRoot\DualRoute.ico"
 )
-foreach ($resource in 'Theme.xaml','MainWindow.xaml','ProgramPicker.xaml','RuleDetails.xaml') {
+foreach ($resource in 'Theme.xaml','MainWindow.xaml','ProgramPicker.xaml','RuleDetails.xaml','PolicyHelp.xaml') {
     $compile += "/resource:$PSScriptRoot\$resource,$resource"
 }
 $sources = (Get-ChildItem -LiteralPath $PSScriptRoot -Filter '*.cs').FullName

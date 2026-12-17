@@ -121,22 +121,18 @@ namespace DualRoute
             if (app == null) return;
 
             Find<TextBlock>("PreviewName").Text = app.Name;
+            Find<Image>("PreviewIcon").Source = app.Icon;
+            Find<TextBlock>("PreviewCount").Text = "包含 " + app.Programs.Length + " 个程序文件";
             var caption = Find<TextBlock>("PreviewTitle");
             caption.Text = app.Subtitle;
             caption.Visibility = String.Equals(app.Name, app.Subtitle, StringComparison.CurrentCultureIgnoreCase) ? Visibility.Collapsed : Visibility.Visible;
-            Find<ItemsControl>("PreviewPrograms").ItemsSource = app.Programs.Select((program, index) => new
+            Find<ItemsControl>("PreviewPrograms").ItemsSource = app.Programs.Select((program, index) =>
             {
-                Label = program.FileName + (index == 0 && app.Programs.Length > 1 ? "  ·  主程序" : ""),
-                Path = program.Path,
-                Connections = DescribeConnections(program.Path),
+                var file = new RuleFile(program.Path, index);
+                ProcessNetwork.TcpCounts value;
+                if (counts != null && counts.TryGetValue(program.Path, out value)) file.ShowTcp(value);
+                return file;
             }).ToArray();
-        }
-
-        private string DescribeConnections(string path)
-        {
-            ProcessNetwork.TcpCounts value;
-            if (counts == null || !counts.TryGetValue(path, out value)) return "TCP 连接 · 未读取";
-            return value.V4 == 0 && value.V6 == 0 ? "暂无 TCP 连接" : "TCP 连接 · IPv4 " + value.V4 + "  ·  IPv6 " + value.V6;
         }
 
         private void BeginTargeting(object sender, MouseButtonEventArgs args)

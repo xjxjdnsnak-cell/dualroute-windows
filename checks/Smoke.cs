@@ -104,6 +104,19 @@ namespace DualRoute
                 var restored = store.Load().Single().WithMode(Mode.Only4);
                 Check(restored.Name == "识图应用" && restored.ProgramPaths.SequenceEqual(new[] { program, helper }), "group and labels survive load and change");
                 var appRules = new[] { new RuleRow(restored) };
+                var row = appRules[0];
+                Check(row.Matches("识图") && row.Matches("TESTHELPER") && !row.Matches("nonsense"), "rule search includes helper names");
+                row.ShowTcp(new Dictionary<string, ProcessNetwork.TcpCounts>
+                {
+                    { program, new ProcessNetwork.TcpCounts { V4 = 2, V6 = 1 } },
+                    { helper, new ProcessNetwork.TcpCounts { V4 = 0, V6 = 4 } }
+                });
+                Check(row.Tcp4 == "2" && row.Tcp6 == "5" && row.Files[1].Tcp4 == "0" && row.Files[1].Tcp6 == "4", "IPv4/IPv6 are summed separately by app");
+                string unrestricted = row.ConnectionNote;
+                row.AppliedFamily = Family.IPv4;
+                Check(unrestricted != row.ConnectionNote && row.ConnectionNote.Contains("入站"), "explain opposite-family TCP counts when restricted");
+                row.ShowTcp(null);
+                Check(row.Tcp4 == "—" && row.Files[1].Tcp6 == "—", "unavailable counts are distinct from zero");
                 var missing = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 var decisions = MainWindow.ChooseRules(appRules, null, missing);
                 Check(decisions.Count == 2 && decisions.Values.All(value => value == Family.IPv4), "the app rule applies to both executables");
@@ -114,7 +127,7 @@ namespace DualRoute
                 Expect<InvalidDataException>(() => store.Load(), "duplicate executable across two named rules");
             }
             finally { File.Delete(settings); }
-            Report(log, "PASS v1 settings, v2 grouped settings, change persistence, duplicate protection and per-file policy mapping");
+            Report(log, "PASS v1/v2 settings, persistence, duplicates, per-file policy mapping, helper search and protocol totals");
 
             Check(Marshal.SizeOf(typeof(Native.Session)) == 72, "FWPM_SESSION0 size");
             Check(Marshal.SizeOf(typeof(Native.Sublayer)) == 72, "FWPM_SUBLAYER0 size");
@@ -232,13 +245,28 @@ namespace DualRoute
                         Check(store.Load().Single().Mode == Mode.Only6, "selection persists");
                         Check(((Button)main.FindName("Toggle")).IsEnabled, "configured strategy enables activation");
                         Capture(main, "03-rules.png");
+                        var search = (TextBox)main.FindName("RuleSearch");
+                        var rules = (ItemsControl)main.FindName("RuleList");
+                        search.Text = "unmatched-" + Guid.NewGuid().ToString("N");
+                        Check(rules.Items.Count == 0 && ((FrameworkElement)main.FindName("NoMatches")).IsVisible, "rule filter has a no-match view");
+                        Check(((Button)main.FindName("Toggle")).IsEnabled && store.Load().Single().Mode == Mode.Only6, "hidden rules remain enabled and saved");
+                        search.Text = Path.GetFileName(fixturePath).ToUpperInvariant();
+                        Check(rules.Items.Count == 1, "find rule by executable");
+                        ((Button)main.FindName("ClearSearch")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                        Check(search.Text == "" && rules.Items.Count == 1, "clear filter restores rules");
+                        main.Width = main.MinWidth;
+                        main.Height = main.MinHeight;
+                        await Task.Delay(120);
+                        Capture(main, "03-compact.png");
+                        Check(ChildControls<ComboBox>(main).Single().SelectedValue.Equals(Mode.Only6), "reloading a filtered rule preserves the policy");
 
                         await ChooseRunning(main, fixture, false);
                         Check(store.Load().Count == 1, "duplicate application is rejected");
                         await CheckDetails(main, fixturePath);
+                        CheckHelp(main);
                         ChildControls<Button>(main).Single(button => button.Name == "RemoveRule").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                         Check(store.Load().Count == 0, "delete rule persists");
-                        Report(log, "PASS live WPF picker, display-name/window-title search, crosshair drag to a separate window, add, policy edit, details, duplicate handling and removal");
+                        Report(log, "PASS live WPF picker, window search, crosshair drag, add, policy edit, rule search, compact layout, file details, help, duplicates and removal");
                         main.Close();
                     }
                     catch (Exception ex)
@@ -373,6 +401,24 @@ namespace DualRoute
             }
         }
 
+        private static void CheckHelp(Window main)
+        {
+            var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(150) };
+            int count = 0;
+            timer.Tick += (sender, args) =>
+            {
+                timer.Stop();
+                var dialog = main.OwnedWindows.OfType<Window>().Single(window => window.IsVisible);
+                count = ((ItemsControl)dialog.FindName("Policies")).Items.Count;
+                Capture(dialog, "05-help.png");
+                dialog.Close();
+            };
+            timer.Start();
+            ((Button)main.FindName("HelpButton")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            timer.Stop();
+            Check(count == PolicyChoice.All.Length, "help lists all available policies");
+        }
+
         private static async Task CheckDetails(Window main, string path)
         {
             Exception error = null;
@@ -384,6 +430,13 @@ namespace DualRoute
                 try
                 {
                     Check(ChildControls<TextBox>(dialog).Any(input => input.Text == path && input.IsReadOnly), "full executable path is visible and copyable in details");
+                    var file = (RuleFile)((ItemsControl)dialog.FindName("Paths")).Items[0];
+                    var row = (RuleRow)dialog.DataContext;
+                    var sample = new Dictionary<string, ProcessNetwork.TcpCounts> { { file.Path, new ProcessNetwork.TcpCounts { V4 = 12, V6 = 34 } } };
+                    row.ShowTcp(sample);
+                    dialog.UpdateLayout();
+                    Check(ChildControls<TextBlock>(dialog).Any(block => block.Text == "12") && ChildControls<TextBlock>(dialog).Any(block => block.Text == "34"), "live updates of both counts reach the details view");
+                    Check(ChildControls<TextBlock>(dialog).Any(block => block.Text.Contains("同时使用")), "detail note explains dual-stack connections while paused");
                     Capture(dialog, "04-details.png");
                 }
                 catch (Exception ex) { error = ex; }
