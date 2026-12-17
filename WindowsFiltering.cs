@@ -130,12 +130,7 @@ namespace DualRoute
                 Marshal.Copy(V4MappedPrefix, 0, addressMask, 16);
                 Marshal.WriteByte(addressMask, 16, 96);
 
-                var conditions = new List<Native.Condition>
-                {
-                    new Native.Condition(AppIdField, Native.Match.Equal, Native.DataType.ByteBlob, appId),
-                };
-                uint excludedFlags = Native.IsReauthorize | (includeLoopback ? 0 : Native.IsLoopback);
-                conditions.Add(new Native.Condition(FlagsField, Native.Match.FlagsNoneSet, Native.DataType.UInt32, new IntPtr(excludedFlags)));
+                var conditions = AppConditions(appId, includeLoopback);
 
                 if (family == Family.IPv4)
                 {
@@ -153,6 +148,19 @@ namespace DualRoute
                 if (appId != IntPtr.Zero) Native.FwpmFreeMemory0(ref appId);
                 if (addressMask != IntPtr.Zero) Marshal.FreeHGlobal(addressMask);
             }
+        }
+
+        internal static List<Native.Condition> AppConditions(IntPtr appId, bool includeLoopback)
+        {
+            var conditions = new List<Native.Condition>
+            {
+                new Native.Condition(AppIdField, Native.Match.Equal, Native.DataType.ByteBlob, appId),
+            };
+            // A policy change reauthorizes existing outbound flows on the next packet.
+            // Exempting reauthorization here would leave the previous family usable.
+            if (!includeLoopback)
+                conditions.Add(new Native.Condition(FlagsField, Native.Match.FlagsNoneSet, Native.DataType.UInt32, new IntPtr(Native.IsLoopback)));
+            return conditions;
         }
 
         private ulong AddFilter(Guid layer, string name, List<Native.Condition> conditions)
@@ -193,7 +201,6 @@ namespace DualRoute
         public const uint Dynamic = 1;
         public const uint Block = 0x1001;
         public const uint IsLoopback = 1;
-        public const uint IsReauthorize = 4;
 
         public enum Match : uint { Equal = 0, FlagsNoneSet = 8, NotEqual = 10 }
         public enum DataType : uint { Empty = 0, UInt32 = 3, ByteBlob = 12, V6AddressMask = 0x101 }
