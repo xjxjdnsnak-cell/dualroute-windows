@@ -22,9 +22,14 @@
                     </ItemsControl>
                 </Border>
                 <TextBlock Text="为什么同时看到 IPv4 和 IPv6？" Style="{StaticResource SectionTitle}" Margin="0,17,0,7"/>
-                <TextBlock Text="先看「当前生效」。自动和优先策略在等待首次探测或两种协议都探测失败时跟随 Windows。要固定一种协议，请选择「仅 IPv4」或「仅 IPv6」并启用规则。"
+                <TextBlock Text="先看「生效状态」。自动和优先策略在等待首次探测或两种协议都探测失败时跟随 Windows。要固定一种协议，请选择「仅 IPv4」或「仅 IPv6」并启用规则。"
                            TextWrapping="Wrap" Foreground="{StaticResource Muted}" LineHeight="22" />
                 <TextBlock Text="点击应用名可查看覆盖的文件。TCP 统计包含入站和空闲连接。切换后，已有出站连接会在下次收发时复查，传输可能中断。若对方只支持被阻止的协议，应用可能无法连接。"
+                           TextWrapping="Wrap" Foreground="{StaticResource Muted}" LineHeight="22" Margin="0,7,0,0" />
+                <TextBlock Text="怎样验证 IPv6 能不能用？" Style="{StaticResource SectionTitle}" Margin="0,17,0,7"/>
+                <TextBlock Text="添加应用时，可以先测试具体域名和端口。网站能连通，下载服务器仍可能不同。试用时请在目标应用里实际刷新或下载，确认操作成功。试用最长 30 秒，结束后自动撤销临时限制。"
+                           TextWrapping="Wrap" Foreground="{StaticResource Muted}" LineHeight="22" />
+                <TextBlock Text="开启流量统计后，清零再试一次。查看各程序的 IPv4、IPv6 收发量和速率。统计包含局域网和入站流量，排除本机回环。没有流量也可能只是应用空闲。"
                            TextWrapping="Wrap" Foreground="{StaticResource Muted}" LineHeight="22" Margin="0,7,0,0" />
             </StackPanel>
         </ScrollViewer>

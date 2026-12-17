@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
@@ -22,6 +23,16 @@ namespace DualRoute
         private readonly RadioButton windowApps;
         private readonly RadioButton backgroundApps;
         private readonly TextBlock noResults;
+        private readonly ComboBox policy;
+        private readonly Dictionary<string, Mode> configured;
+        private readonly bool rulesActive;
+        private readonly TextBox host, port;
+        private readonly Button test, trial;
+        private readonly TextBlock result, trialHint;
+        private List<ServiceTarget> suggestions = new List<ServiceTarget>();
+        private int suggestion, revision;
+        private AppCandidate previewed;
+        public Mode ChosenMode { get { return (Mode)policy.SelectedValue; } }
         private AppCandidate[] available;
         private Dictionary<string, ProcessNetwork.TcpCounts> counts;
         private AppCandidate selected;
@@ -29,8 +40,9 @@ namespace DualRoute
         private bool targeting;
         private bool closed;
 
-        public ProgramPicker(Window owner)
+        public ProgramPicker(Window owner, IEnumerable<Profile> profiles, bool rulesActive)
         {
+            this.rulesActive = rulesActive;
             window = Launcher.Load<Window>("ProgramPicker.xaml");
             window.Owner = owner;
             Launcher.DarkTitlebar(window);
@@ -41,8 +53,31 @@ namespace DualRoute
             windowApps = Find<RadioButton>("WindowApps");
             backgroundApps = Find<RadioButton>("BackgroundApps");
             noResults = Find<TextBlock>("NoResults");
+            policy = Find<ComboBox>("InitialPolicy");
+            policy.ItemsSource = PolicyChoice.All;
+            policy.SelectedValue = Mode.Automatic;
+            host = Find<TextBox>("ServiceHost");
+            port = Find<TextBox>("ServicePort");
+            result = Find<TextBlock>("ServiceResult");
+            trialHint = Find<TextBlock>("TrialHint");
+            test = Find<Button>("TestService");
+            trial = Find<Button>("TryIPv6");
+            host.TextChanged += (sender, args) => ClearResult();
+            port.TextChanged += (sender, args) => ClearResult();
+            test.Click += async (sender, args) => await TestService();
+            trial.Click += async (sender, args) => await RunTrial();
+            Find<Button>("NextService").Click += (sender, args) =>
+            {
+                if (suggestions.Count == 0) return;
+                suggestion = (suggestion + 1) % suggestions.Count;
+                UseSuggestion();
+            };
+            configured = new Dictionary<string, Mode>(StringComparer.OrdinalIgnoreCase);
+            foreach (var profile in profiles)
+                foreach (string path in profile.ProgramPaths) configured[path] = profile.Mode;
 
             search.TextChanged += (sender, args) => Filter();
+            Find<Button>("ClearPickerSearch").Click += (sender, args) => { search.Clear(); search.Focus(); };
             windowApps.Checked += (sender, args) => Filter();
             backgroundApps.Checked += (sender, args) => Filter();
             programs.SelectionChanged += (sender, args) =>
@@ -61,11 +96,22 @@ namespace DualRoute
             target.LostMouseCapture += (sender, args) => CancelTargeting();
             window.PreviewKeyDown += (sender, args) =>
             {
-                if (args.Key != Key.Escape || !targeting) return;
-                CancelTargeting();
+                if (args.Key == Key.Escape && targeting) CancelTargeting();
+                else if (args.Key == Key.Escape && search.IsKeyboardFocused && search.Text.Length > 0) search.Clear();
+                else if (args.Key == Key.Enter && (host.IsKeyboardFocused || port.IsKeyboardFocused))
+                {
+                    if (test.IsEnabled) test.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                }
+                else if (args.Key == Key.Down && search.IsKeyboardFocused && programs.Items.Count > 0)
+                {
+                    programs.SelectedIndex = 0;
+                    programs.ScrollIntoView(programs.SelectedItem);
+                    programs.Focus();
+                }
+                else return;
                 args.Handled = true;
             };
-            window.Closed += (sender, args) => { closed = true; CancelTargeting(); };
+            window.Closed += (sender, args) => { closed = true; revision++; CancelTargeting(); };
             window.Loaded += async (sender, args) =>
             {
                 search.Focus();
@@ -100,26 +146,44 @@ namespace DualRoute
         {
             string term = search.Text.Trim();
             Find<TextBlock>("SearchPlaceholder").Visibility = search.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+            Find<Button>("ClearPickerSearch").Visibility = search.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+            Find<FrameworkElement>("CategoryTabs").Visibility = term.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+            var results = Find<TextBlock>("SearchResults");
+            results.Visibility = term.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
             if (available == null) return;
             bool showWindows = windowApps.IsChecked == true;
             var previous = programs.SelectedItem as AppCandidate;
-            var matches = available.Where(app => app.HasWindow == showWindows && app.Matches(term)).ToArray();
+            var matches = term.Length == 0 ? available.Where(app => app.HasWindow == showWindows).ToArray()
+                : available.Where(app => app.Matches(term)).OrderByDescending(app => app.HasWindow).ToArray();
+            results.Text = "窗口和后台应用  ·  " + matches.Length + " 个结果";
             programs.ItemsSource = matches;
             if (previous != null && matches.Contains(previous)) programs.SelectedItem = previous;
-            if (matches.Length == 0 && term.Length > 0 && available.Any(app => app.HasWindow != showWindows && app.Matches(term)))
-                noResults.Text = showWindows ? "切到「后台应用」可以看到匹配项。" : "切到「窗口应用」可以看到匹配项。";
-            else noResults.Text = term.Length > 0 ? "没有匹配的应用。" : (showWindows ? "没有识别到窗口应用。" : "没有识别到后台应用。");
+            noResults.Text = term.Length > 0 ? "没有匹配的应用。也可以浏览 .exe 文件。" : (showWindows ? "没有识别到窗口应用。" : "没有识别到后台应用。");
             noResults.Visibility = matches.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
         }
 
         private void Preview()
         {
             var app = programs.SelectedItem as AppCandidate;
+            if (previewed != app)
+            {
+                previewed = app;
+                revision++;
+                if (app != null) PrepareTests(app);
+            }
             confirm.IsEnabled = app != null;
+            confirm.Content = "添加应用";
             Find<FrameworkElement>("SelectHint").Visibility = app == null ? Visibility.Visible : Visibility.Collapsed;
             Find<FrameworkElement>("AppPreview").Visibility = app == null ? Visibility.Collapsed : Visibility.Visible;
             if (app == null) return;
 
+            Mode existing;
+            bool hasRule = configured.TryGetValue(app.MainPath, out existing);
+            if (hasRule) confirm.Content = AlreadyIncluded(app) ? "完成" : "补全程序";
+            if (hasRule || !policy.IsEnabled) policy.SelectedValue = hasRule ? existing : Mode.Automatic;
+            policy.IsEnabled = !hasRule;
+            Find<TextBlock>("PolicyLabel").Text = hasRule ? "已有策略" : "联网策略";
+            Find<ScrollViewer>("AppPreview").ScrollToTop();
             Find<TextBlock>("PreviewName").Text = app.Name;
             Find<Image>("PreviewIcon").Source = app.Icon;
             Find<TextBlock>("PreviewCount").Text = "包含 " + app.Programs.Length + " 个程序文件";
@@ -133,6 +197,100 @@ namespace DualRoute
                 if (counts != null && counts.TryGetValue(program.Path, out value)) file.ShowTcp(value);
                 return file;
             }).ToArray();
+        }
+
+        private async void PrepareTests(AppCandidate app)
+        {
+            suggestions.Clear();
+            Find<Button>("NextService").Visibility = Visibility.Collapsed;
+            host.Clear();
+            port.Text = "443";
+            ClearResult();
+            Find<TextBlock>("ServiceSource").Text = "可手动填写域名和端口，或使用应用的服务地址。";
+            bool conflict = rulesActive && app.Programs.Any(file => configured.ContainsKey(file.Path)
+                && configured[file.Path] != Mode.Only6 && configured[file.Path] != Mode.Windows);
+            trial.IsEnabled = !conflict;
+            trialHint.Text = conflict ? "已有策略可能冲突，请先暂停规则再试用。" : "临时仅用 IPv6，操作目标应用以检查实际收发。可能中断传输。";
+            int current = revision;
+            await Task.Delay(250);
+            if (closed || current != revision) return;
+            List<ServiceTarget> targets;
+            try { targets = await Task.Run(() => ServiceTarget.Suggest(app)); }
+            catch (Exception) { targets = new List<ServiceTarget>(); }
+            if (closed || current != revision) return;
+            if (targets.Count == 0)
+            {
+                Find<TextBlock>("ServiceSource").Text = "未识别到服务地址，可手动输入或直接试用。";
+                return;
+            }
+            suggestions = targets;
+            suggestion = 0;
+            Find<Button>("NextService").Visibility = targets.Count > 1 ? Visibility.Visible : Visibility.Collapsed;
+            UseSuggestion();
+        }
+
+        private void UseSuggestion()
+        {
+            var target = suggestions[suggestion];
+            host.Text = target.Host;
+            host.CaretIndex = 0;
+            port.Text = target.Port.ToString();
+            Find<TextBlock>("ServiceSource").Text = target.Source;
+        }
+
+        private void ClearResult()
+        {
+            revision++;
+            test.IsEnabled = !String.IsNullOrWhiteSpace(host.Text);
+            Find<TextBlock>("HostHint").Visibility = host.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+            Find<TextBlock>("ServiceSource").Text = "手动指定服务地址和 TCP 端口。";
+            result.Text = "由双栈主动发起 IPv6 握手，不改变应用规则。";
+            result.Foreground = (System.Windows.Media.Brush)window.FindResource("Quiet");
+        }
+
+        private async Task TestService()
+        {
+            int current = ++revision;
+            test.IsEnabled = false;
+            result.Text = "正在尝试 IPv6 连接…";
+            string message;
+            try { message = await ServiceTarget.Test(host.Text, port.Text); }
+            catch (Exception) { message = "测试未完成，请检查网络或换一个地址。"; }
+            if (closed || current != revision) return;
+            result.Text = message;
+            result.Foreground = (System.Windows.Media.Brush)window.FindResource(message.StartsWith("IPv6 握手成功") ? "Mint" : "Warn");
+            test.IsEnabled = true;
+        }
+
+        private async Task RunTrial()
+        {
+            var app = previewed;
+            if (app == null) return;
+            string[] files = app.Programs.Select(file => file.Path).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+            if (files.Any(path => path.Contains("\"") || !File.Exists(path)))
+            {
+                trialHint.Text = "应用文件已变化，请重新选择。";
+                return;
+            }
+            var args = "--trial " + String.Join(" ", files.Select(path => "\"" + path + "\""));
+            var request = new ProcessStartInfo(Launcher.ExePath, args)
+            {
+                UseShellExecute = true, Verb = "runas", WorkingDirectory = Path.GetDirectoryName(Launcher.ExePath)
+            };
+            window.IsEnabled = false;
+            try
+            {
+                using (var process = Process.Start(request))
+                {
+                    await Task.Run(() => process.WaitForExit());
+                    if (!closed && previewed == app) trialHint.Text = TrialWindow.Outcome(process.ExitCode);
+                }
+            }
+            catch (Win32Exception ex)
+            {
+                trialHint.Text = ex.NativeErrorCode == 1223 ? "已取消管理员授权，未试用。" : "无法启动应用测试。" + ex.Message;
+            }
+            finally { if (!closed) { window.IsEnabled = true; window.Activate(); } }
         }
 
         private void BeginTargeting(object sender, MouseButtonEventArgs args)
@@ -204,12 +362,33 @@ namespace DualRoute
                 Multiselect = false,
             };
             if (dialog.ShowDialog(window) != true) return;
-            try { Finish(AppCandidate.ForFile(Profile.NormalizePath(dialog.FileName))); }
+            try
+            {
+                var app = AppCandidate.ForFile(Profile.NormalizePath(dialog.FileName));
+                var all = available ?? new AppCandidate[0];
+                var existing = all.FirstOrDefault(item => item.Programs.Any(file => String.Equals(file.Path, app.MainPath, StringComparison.OrdinalIgnoreCase)));
+                if (existing != null) app = existing;
+                else available = new[] { app }.Concat(all).ToArray();
+                search.Text = app.MainPath;
+                Filter();
+                programs.SelectedItem = app;
+                programs.ScrollIntoView(app);
+            }
             catch (Exception ex) { Find<TextBlock>("TargetHint").Text = "无法识别该程序。" + ex.Message; }
+        }
+
+        private bool AlreadyIncluded(AppCandidate app)
+        {
+            return app.Programs.All(file => configured.ContainsKey(file.Path));
         }
 
         private void Finish(AppCandidate app)
         {
+            if (AlreadyIncluded(app))
+            {
+                window.DialogResult = false;
+                return;
+            }
             if (String.Equals(app.MainPath, Launcher.ExePath, StringComparison.OrdinalIgnoreCase))
             {
                 Find<TextBlock>("TargetHint").Text = "请选择另一个应用。";
