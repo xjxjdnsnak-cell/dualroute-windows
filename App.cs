@@ -13,8 +13,8 @@ using System.Windows.Markup;
 [assembly: AssemblyTitle("双栈")]
 [assembly: AssemblyProduct("双栈 · 应用网络")]
 [assembly: AssemblyDescription("按应用管理 IPv4 和 IPv6")]
-[assembly: AssemblyVersion("1.2.0.0")]
-[assembly: AssemblyFileVersion("1.2.0.0")]
+[assembly: AssemblyVersion("1.2.1.0")]
+[assembly: AssemblyFileVersion("1.2.1.0")]
 [assembly: TargetFramework(".NETFramework,Version=v4.8")]
 [assembly: DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
 

@@ -19,10 +19,16 @@ namespace DualRoute
         public string Path { get; private set; }
         public string FileName { get { return System.IO.Path.GetFileName(Path); } }
         public string Publisher { get; private set; }
+        internal bool IsNetdiskMain
+        {
+            get { return FileName.Equals("BaiduNetdisk.exe", IgnoreCase) && Publisher.Equals("Baidu.com, Inc.", IgnoreCase)
+                && product.Equals("BaiduYunGuanjia Application", IgnoreCase); }
+        }
         public string Name
         {
             get
             {
+                if (IsNetdiskMain) return "百度网盘";
                 if (IsWindowsComponent || product.Length == 0 || product.StartsWith("Microsoft Office", IgnoreCase))
                     return description.Length == 0 ? System.IO.Path.GetFileNameWithoutExtension(Path) : description;
                 return product;
@@ -127,6 +133,8 @@ namespace DualRoute
 
         public static AppCandidate ForFile(string path)
         {
+            var netdisk = BaiduNetdisk.Find(new[] { path }, ProgramIdentity.Read).FirstOrDefault();
+            if (netdisk != null) return new AppCandidate(netdisk[0], netdisk.Skip(1), new string[0], true);
             return new AppCandidate(ProgramIdentity.Read(path), new ProgramIdentity[0], new string[0], true);
         }
     }
@@ -162,6 +170,15 @@ namespace DualRoute
                 var owners = group.Select(process => FindOwner(process, byId, identity, titles)).Distinct(PathComparer).ToArray();
                 return owners.Length == 1 ? owners[0] : group.Key;
             }, PathComparer);
+
+            foreach (var files in BaiduNetdisk.Find(identity.Keys, readIdentity))
+            {
+                foreach (var file in files)
+                {
+                    identity[file.Path] = file;
+                    ownerByPath[file.Path] = files[0].Path;
+                }
+            }
 
             return ownerByPath.Keys.GroupBy(path => RootForPath(path, ownerByPath), PathComparer)
                 .Select(group => new AppCandidate(identity[group.Key], group.Where(path => !PathComparer.Equals(path, group.Key))

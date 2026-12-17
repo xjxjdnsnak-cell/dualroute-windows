@@ -50,7 +50,10 @@ namespace DualRoute
         public RuleFile(string path, int index)
         {
             Path = path;
-            Label = System.IO.Path.GetFileName(path) + (index == 0 ? "  ·  主程序" : "  ·  辅助程序");
+            string file = System.IO.Path.GetFileName(path);
+            if (path.EndsWith(@"\module\BrowserEngine\baidunetdiskhost.exe", StringComparison.OrdinalIgnoreCase))
+                file = @"BrowserEngine\" + file;
+            Label = file + (index == 0 ? "  ·  主程序" : "  ·  辅助程序");
             Missing = Visibility.Collapsed;
         }
 
@@ -235,7 +238,11 @@ namespace DualRoute
             ShowProbe("4", null);
             ShowProbe("6", null);
 
-            try { foreach (var profile in store.Load()) rows.Add(new RuleRow(profile)); }
+            try
+            {
+                foreach (var profile in BaiduNetdisk.Expand(store.Load(), ProgramIdentity.Read))
+                    rows.Add(new RuleRow(profile));
+            }
             catch (Exception ex)
             {
                 rows.Clear();

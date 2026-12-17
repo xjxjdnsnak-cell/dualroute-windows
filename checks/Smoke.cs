@@ -154,6 +154,7 @@ namespace DualRoute
             var results = NetworkProbe.Measure().GetAwaiter().GetResult();
             Report(log, "Live TCP 443 probe: IPv4 " + Format(results.Samples4) + "; IPv6 " + Format(results.Samples6));
             TestDiscovery(log);
+            TestNetdisk(log);
             Check(ProcessNetwork.ReadConnections(new[] { Launcher.ExePath }).ContainsKey(Launcher.ExePath), "read both TCP tables");
             if (results.Samples4[0].HasValue) CheckConnectionCount("223.5.5.5", false);
             if (results.Samples6[0].HasValue) CheckConnectionCount("2400:3200::1", true);
@@ -195,7 +196,56 @@ namespace DualRoute
             Check(paths.Length == paths.Distinct(StringComparer.OrdinalIgnoreCase).Count(), "every live executable is in a single catalog row");
             var liveSteam = live.FirstOrDefault(app => app.Name == "Steam");
             if (liveSteam != null) Report(log, "Live Steam catalog: " + String.Join(", ", liveSteam.Programs.Select(program => program.FileName)));
+            foreach (var netdisk in live.Where(app => app.Name == "百度网盘"))
+                Report(log, "Live Netdisk catalog: " + String.Join(", ", netdisk.Programs.Select(program => program.FileName)));
             Report(log, "PASS grouped app identity, window title search, conservative association, and live icon catalog");
+        }
+
+        private static void TestNetdisk(TextWriter log)
+        {
+            const string root = @"C:\Apps\网盘\";
+            const string main = root + "BaiduNetdisk.exe";
+            const string unite = root + @"module\BrowserEngine\BaiduNetdiskUnite.exe";
+            const string host = root + @"module\BrowserEngine\baidunetdiskhost.exe";
+            const string otherHost = root + "BaiduNetdiskHost.exe";
+            const string unrelated = @"C:\Other\baidunetdiskhost.exe";
+            Func<string, ProgramIdentity> metadata = path =>
+            {
+                string product = path == main ? "BaiduYunGuanjia Application" : path == unite ? "BaiduNetdiskUnite" : "";
+                string publisher = new[] { main, unite, host, otherHost, unrelated }.Contains(path, StringComparer.OrdinalIgnoreCase)
+                    ? "Baidu.com, Inc." : "Other";
+                return new ProgramIdentity(path, product, null, publisher);
+            };
+            var processes = new[]
+            {
+                new DiscoveredProcess(1, 0, 1, main), new DiscoveredProcess(2, 1, 2, unite),
+                new DiscoveredProcess(3, 2, 3, host), new DiscoveredProcess(4, 2, 4, unrelated)
+            };
+            var catalog = ApplicationDiscovery.Group(processes, new[] { new AppWindow(unite, "百度网盘") }, metadata, false);
+            var app = catalog.Single(item => item.MainPath == main);
+            Check(app.HasWindow && app.Name == "百度网盘" && app.Programs.Any(file => file.Path == host),
+                "Netdisk window, main and BrowserEngine host with empty product metadata must share one rule");
+            Check(app.Programs.Length == 4 && app.Programs.Any(file => file.Path == otherHost) &&
+                catalog.Single(item => item.MainPath == unrelated).Programs.Length == 1, "both installed hosts, no unrelated executables");
+            var oldMain = new Profile(main, Mode.Only6);
+            var oldWindow = new Profile(unite, Mode.Only6);
+            var legacy = new List<Profile> { oldWindow, new Profile(unrelated, Mode.Prefer4), oldMain };
+            var updated = BaiduNetdisk.Expand(legacy, metadata);
+            Check(updated.Count == 2 && updated.Single(rule => rule.Path == unrelated).Mode == Mode.Prefer4,
+                "upgrade preserves unrelated settings");
+            var upgraded = updated.Single(rule => rule.Path == main);
+            Check(upgraded.Mode == Mode.Only6 && upgraded.ProgramPaths.Count == 4 && upgraded.ProgramPaths.Contains(host),
+                "existing Only6 rules include BrowserEngine host at next startup");
+            Check(BaiduNetdisk.Expand(updated, metadata).Single(rule => rule.Path == main).ProgramPaths.SequenceEqual(upgraded.ProgramPaths),
+                "repeated upgrades preserve the same paths");
+            var fromWindow = BaiduNetdisk.Expand(new List<Profile> { oldWindow }, metadata).Single();
+            Check(fromWindow.Path == main && fromWindow.ProgramPaths.Contains(host) && fromWindow.ProgramPaths.Contains(unite),
+                "old window-only selection covers the entire installation");
+            var split = BaiduNetdisk.Expand(new List<Profile> { oldMain, oldWindow.WithMode(Mode.Only4), new Profile(otherHost, Mode.Windows) }, metadata);
+            Check(split.Count == 3 && split.Single(rule => rule.ProgramPaths.Contains(host)).Mode == Mode.Only4 &&
+                split.Single(rule => rule.ProgramPaths.Contains(otherHost)).Mode == Mode.Windows &&
+                split.Single(rule => rule.ProgramPaths.Contains(main)).Mode == Mode.Only6, "conflicting and standalone policies stay separate");
+            Report(log, "PASS Netdisk window, both helper paths, legacy profile upgrade and policy conflicts");
         }
 
         private static void CheckConnectionCount(string address, bool ipv6)
@@ -510,6 +560,7 @@ namespace DualRoute
                 ipv6.Start();
                 int port4 = ((IPEndPoint)ipv4.LocalEndpoint).Port;
                 int port6 = ((IPEndPoint)ipv6.LocalEndpoint).Port;
+                CheckNetdiskHost(log, port4, port6);
                 int pass = 0;
                 int deny = 13;
                 CheckWire(target, "127.0.0.1", port4, false, pass);
@@ -582,6 +633,43 @@ namespace DualRoute
                 ipv6.Stop();
                 File.Delete(target);
                 File.Delete(control);
+            }
+        }
+
+        private static void CheckNetdiskHost(TextWriter log, int port4, int port6)
+        {
+            string folder = Path.Combine(Output, Guid.NewGuid().ToString("N"));
+            string browser = Path.Combine(folder, @"module\BrowserEngine");
+            string main = Path.Combine(folder, "BaiduNetdisk.exe");
+            string host = Path.Combine(browser, "baidunetdiskhost.exe");
+            Directory.CreateDirectory(browser);
+            try
+            {
+                File.Copy(Launcher.ExePath, main);
+                File.Copy(Launcher.ExePath, host);
+                var profiles = new List<Profile> { new Profile(main, Mode.Only6) };
+                BaiduNetdisk.Expand(profiles, path => File.Exists(path) ? new ProgramIdentity(path,
+                    path == main ? "BaiduYunGuanjia Application" : "", null, "Baidu.com, Inc.") : null);
+                var rules = MainWindow.ChooseRules(profiles.Select(profile => new RuleRow(profile)), null, new HashSet<string>());
+                Check(rules.Count == 2 && rules[host] == Family.IPv6, "temporary helper inherits the application policy");
+                CheckWire(host, "127.0.0.1", port4, false, 0);
+                using (var session = new WfpSession(Guid.NewGuid(), true))
+                {
+                    session.Apply(rules);
+                    CheckWire(host, "127.0.0.1", port4, false, 13);
+                    CheckWire(host, "::ffff:127.0.0.1", port4, true, 13);
+                    CheckWire(host, "::1", port6, false, 0);
+                }
+                CheckWire(host, "127.0.0.1", port4, false, 0);
+                Report(log, "PASS Netdisk helper fixture blocks native and mapped IPv4, allows IPv6 and recovers after cleanup");
+            }
+            finally
+            {
+                File.Delete(host);
+                File.Delete(main);
+                Directory.Delete(browser);
+                Directory.Delete(Path.Combine(folder, "module"));
+                Directory.Delete(folder);
             }
         }
 
