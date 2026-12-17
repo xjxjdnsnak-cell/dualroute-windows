@@ -37,6 +37,7 @@ namespace DualRoute
                 try
                 {
                     if (suite == "--gui") return Gui(stream);
+                    if (suite == "--traffic") { CheckTraffic(stream); return 0; }
                     if (suite == "--wfp") LiveWfp(stream);
                     else Basic(stream);
                     return 0;
@@ -155,10 +156,41 @@ namespace DualRoute
             Report(log, "Live TCP 443 probe: IPv4 " + Format(results.Samples4) + "; IPv6 " + Format(results.Samples6));
             TestDiscovery(log);
             TestNetdisk(log);
+            CheckServiceTest(log);
             Check(ProcessNetwork.ReadConnections(new[] { Launcher.ExePath }).ContainsKey(Launcher.ExePath), "read both TCP tables");
             if (results.Samples4[0].HasValue) CheckConnectionCount("223.5.5.5", false);
             if (results.Samples6[0].HasValue) CheckConnectionCount("2400:3200::1", true);
             Report(log, "PASS process picker source and both TCP tables, including counts for reachable live sessions");
+        }
+
+        private static void CheckServiceTest(TextWriter log)
+        {
+            var listener = new TcpListener(IPAddress.IPv6Loopback, 0);
+            listener.Start();
+            string port = ((IPEndPoint)listener.LocalEndpoint).Port.ToString();
+            try
+            {
+                string result = ServiceTarget.Test("[::1]", port).GetAwaiter().GetResult();
+                Check(result.Contains("成功") && listener.Pending(), "active IPv6 handshake reaches the requested service");
+                Check(ServiceTarget.Test("127.0.0.1", port).Result.Contains("未找到"), "no IPv4 fallback");
+                Check(ServiceTarget.Test("::ffff:127.0.0.1", port).Result.Contains("未找到"), "no mapped IPv4 fallback");
+                Check(ServiceTarget.Test("::1", "0").Result.Contains("端口"), "invalid test port");
+            }
+            finally { listener.Stop(); }
+            Check(ServiceTarget.Test("::1", port).Result.Contains("未连通"), "detect unreachable IPv6 service");
+            var row = new RuleRow(new Profile(Launcher.ExePath, Mode.Only6, "Test", new[] { Launcher.ExePath + ".other.exe" }));
+            var sample = new Dictionary<string, Traffic>
+            {
+                { row.Path, new Traffic { Sent4 = 1024, Received6 = 512 } },
+                { row.Files[1].Path, new Traffic { Sent6 = 512 } }
+            };
+            row.RecordTraffic(sample, 2);
+            Check(row.Sum4 == "1 KB" && row.Rate6 == "512 B/s" && row.Files[1].Sum6 == "512 B", "file totals, duration and app aggregation");
+            row.RecordTraffic(new Dictionary<string, Traffic>(), 1);
+            Check(row.Sum6 == "1 KB" && row.Rate6 == "0 B/s", "idle period preserves cumulative bytes");
+            row.RecordTraffic(null, 0);
+            Check(row.Sum4 == "—" && row.Rate6 == "—", "unavailable is distinct from idle");
+            Report(log, "PASS active IPv6 success, refusal, IPv4-only input, traffic aggregation and reset");
         }
 
         private static void TestDiscovery(TextWriter log)
@@ -283,7 +315,7 @@ namespace DualRoute
                         Check(!((Button)main.FindName("Toggle")).IsEnabled, "empty rules prevent activation");
                         Capture(main, "01-empty.png");
                         await ChooseRunning(main, fixture, true);
-                        Check(store.Load().Single().Path == fixturePath && store.Load().Single().Mode == Mode.Automatic, "add running app by dragging to its window");
+                        Check(store.Load().Single().Path == fixturePath && store.Load().Single().Mode == Mode.Prefer6, "add app with the policy chosen in the picker");
 
                         var combo = ChildControls<ComboBox>(main).Single();
                         combo.IsDropDownOpen = true;
@@ -315,7 +347,18 @@ namespace DualRoute
                         await CheckDetails(main, fixturePath);
                         CheckHelp(main);
                         ChildControls<Button>(main).Single(button => button.Name == "RemoveRule").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-                        Check(store.Load().Count == 0, "delete rule persists");
+                        Check(store.Load().Count == 0, "delete rule persists, status = " + ((TextBlock)main.FindName("Notice")).Text);
+                        var undo = (Button)main.FindName("UndoRemove");
+                        Check(undo.IsVisible, "offer undo after deleting last app");
+                        undo.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                        Check(store.Load().Single().Mode == Mode.Only6 && !undo.IsVisible, "undo restores saved strategy");
+                        Check(((TextBlock)main.FindName("StateLabel")).Text.Contains("暂停"), "saved is not active");
+                        var trial = new TrialWindow(new[] { fixturePath });
+                        trial.Window.Show();
+                        await Task.Delay(160);
+                        Capture(trial.Window, "06-trial.png");
+                        trial.Window.Close();
+                        Check(trial.Result != TrialWindow.Failed, "closing the trial before starting makes no changes");
                         Report(log, "PASS live WPF picker, window search, crosshair drag, add, policy edit, rule search, compact layout, file details, help, duplicates and removal");
                         main.Close();
                     }
@@ -381,6 +424,7 @@ namespace DualRoute
                     else list.SelectedItem = first;
                     Check(list.SelectedItem == first, "select exact app (rather than using the visible window title as an executable)");
                     Check(((Button)picker.FindName("Confirm")).IsEnabled, "valid result enables confirmation");
+                    if (!drag) Check((string)((Button)picker.FindName("Confirm")).Content == "完成", "existing app can be tested without adding a duplicate");
                     Check(((ItemsControl)picker.FindName("PreviewPrograms")).Items.Count == first.Programs.Length, "matched files are previewed before adding");
                     if (drag)
                     {
@@ -391,11 +435,33 @@ namespace DualRoute
                             list.SelectedItem = steam;
                             Check(((ItemsControl)picker.FindName("PreviewPrograms")).Items.Count == steam.Programs.Length, "multiple Steam program files are visible in the preview");
                             Check(!((TextBlock)picker.FindName("TargetHint")).Text.StartsWith("已识别", StringComparison.Ordinal), "manual selection clears old crosshair feedback");
+                            var serviceHost = (TextBox)picker.FindName("ServiceHost");
+                            for (int retry = 0; retry < 40 && serviceHost.Text.Length == 0; retry++) await Task.Delay(100);
+                            Check(serviceHost.Text.Length > 0, "suggest a test target for Steam");
                             Capture(picker, "02-steam-app.png");
                             search.Text = "窗口识别测试";
                             list.SelectedItem = first;
                         }
-                        Capture(picker, "02-picker.png");
+                        var service = new TcpListener(IPAddress.IPv6Loopback, 0);
+                        service.Start();
+                        try
+                        {
+                            var host = (TextBox)picker.FindName("ServiceHost");
+                            var test = (Button)picker.FindName("TestService");
+                            var status = (TextBlock)picker.FindName("ServiceResult");
+                            host.Text = "::1";
+                            ((TextBox)picker.FindName("ServicePort")).Text = ((IPEndPoint)service.LocalEndpoint).Port.ToString();
+                            test.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                            for (int i = 0; i < 30 && !test.IsEnabled; i++) await Task.Delay(100);
+                            Check(status.Text.Contains("成功") && service.Pending(), "picker actively connects to selected IPv6 endpoint");
+                            Capture(picker, "02-picker.png");
+                            host.Text = "127.0.0.1";
+                            Check(!status.Text.Contains("成功"), "old result cleared on change");
+                        }
+                        finally { service.Stop(); }
+                        var policy = (ComboBox)picker.FindName("InitialPolicy");
+                        Check(policy.Items.Count == 6 && policy.IsEnabled, "initial policy choices");
+                        policy.SelectedValue = Mode.Prefer6;
                     }
                     ((Button)picker.FindName("Confirm")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                 }
@@ -407,7 +473,7 @@ namespace DualRoute
                 }
             };
             timer.Start();
-            ((Button)main.FindName("AddProgram")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            ((Button)main.FindName(drag ? "FirstApp" : "AddProgram")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             timer.Stop();
             if (error != null) throw error;
             await Task.Delay(160);
@@ -671,6 +737,106 @@ namespace DualRoute
                 Directory.Delete(Path.Combine(folder, "module"));
                 Directory.Delete(folder);
             }
+        }
+
+        private static void CheckTraffic(TextWriter log)
+        {
+            string[] target = { Launcher.ExePath };
+            using (var monitor = new TrafficMonitor(target, true))
+            {
+                using (var tcp4 = new TestConnection(IPAddress.Loopback))
+                using (var tcp6 = new TestConnection(IPAddress.IPv6Loopback))
+                {
+                    Check(tcp4.Transfers() && tcp6.Transfers(), "send TCP test data");
+                    WaitTraffic(monitor, log, "TCP", 1);
+                }
+                monitor.Reset(target);
+                foreach (var ip in new[] { IPAddress.Loopback, IPAddress.IPv6Loopback })
+                {
+                    using (var receiver = new UdpClient(new IPEndPoint(ip, 0)))
+                    using (var sender = new UdpClient(ip.AddressFamily))
+                    {
+                        receiver.Client.ReceiveTimeout = 2000;
+                        IPEndPoint from = null;
+                        sender.Send(new byte[100], 100, (IPEndPoint)receiver.Client.LocalEndPoint);
+                        Check(receiver.Receive(ref from).Length == 100, "UDP delivered");
+                    }
+                }
+                WaitTraffic(monitor, log, "UDP", 100);
+                monitor.Reset(new string[0]);
+                using (var ignored = new TestConnection(IPAddress.Loopback))
+                    Check(ignored.Transfers(), "send untracked data");
+                System.Threading.Thread.Sleep(1800);
+                Check(monitor.Take().Count == 0, "don't count an unselected process");
+            }
+            using (var monitor = new TrafficMonitor(target))
+            {
+                using (var loop = new TestConnection(IPAddress.Loopback))
+                    Check(loop.Transfers(), "loopback transfer");
+                System.Threading.Thread.Sleep(1900);
+                Check(monitor.Take().Count == 0, "exclude loopback in production mode");
+            }
+            Report(log, "PASS traffic session restart, target isolation and loopback exception");
+            CheckTrial(log);
+        }
+
+        private static void CheckTrial(TextWriter log)
+        {
+            var paths = new[] { Launcher.ExePath };
+            var v4 = IPAddress.Parse("223.5.5.5");
+            var v6 = IPAddress.Parse("2400:3200::1");
+            Check(NetworkProbe.Connect(v4, 443, 3000).Result.HasValue, "trial IPv4 baseline");
+            foreach (bool early in new[] { true, false })
+            {
+                using (var cancel = new System.Threading.CancellationTokenSource())
+                {
+                    var signal = new TaskCompletionSource<bool>();
+                    var progress = new Progress<string>(message => signal.TrySetResult(true));
+                    var watch = Stopwatch.StartNew();
+                    var task = Task.Run(() => TrialWindow.Measure(paths, early ? 30 : 5, cancel.Token, progress));
+                    Traffic sum;
+                    try
+                    {
+                        if (!signal.Task.Wait(5500)) throw new TimeoutException("trial start");
+                        Check(!NetworkProbe.Connect(v4, 443, 1700).Result.HasValue, "IPv4 denied in trial");
+                        if (early) cancel.Cancel();
+                        else
+                        using (var socket = new TcpClient(AddressFamily.InterNetworkV6))
+                        {
+                            Check(socket.ConnectAsync(v6, 443).Wait(2400), "trial permits IPv6");
+                            socket.ReceiveTimeout = socket.SendTimeout = 2400;
+                            using (var ssl = new System.Net.Security.SslStream(socket.GetStream()))
+                            {
+                                ssl.AuthenticateAsClient("dns.alidns.com", null, System.Security.Authentication.SslProtocols.Tls12, false);
+                            }
+                        }
+                        sum = task.GetAwaiter().GetResult();
+                    }
+                    finally
+                    {
+                        cancel.Cancel();
+                        task.GetAwaiter().GetResult();
+                    }
+                    Check(early ? watch.Elapsed.TotalSeconds < 15 : watch.Elapsed.TotalSeconds >= 5, "trial deadline");
+                    if (!early) Check(sum.Sent6 > 0 && sum.Received6 > 0 && sum.Total4 == 0, "observe actual IPv6 TLS traffic only");
+                    Check(NetworkProbe.Connect(v4, 443, 3000).Result.HasValue, "trial restores IPv4");
+                    Report(log, "PASS trial " + (early ? "cancel" : "timeout") + ", IPv4 restored, IPv6 rx/tx " + sum.Received6 + "/" + sum.Sent6);
+                }
+            }
+        }
+
+        private static void WaitTraffic(TrafficMonitor monitor, TextWriter log, string protocol, int size)
+        {
+            Traffic sum = new Traffic();
+            for (int i = 0; i < 10; i++)
+            {
+                System.Threading.Thread.Sleep(400);
+                foreach (var value in monitor.Take().Values) sum.Add(value);
+                if (sum.Received4 >= size && sum.Sent4 >= size && sum.Received6 >= size && sum.Sent6 >= size) break;
+            }
+            Report(log, protocol + " IPv4 rx/tx " + sum.Received4 + "/" + sum.Sent4 + ", IPv6 rx/tx " + sum.Received6 + "/" + sum.Sent6);
+            Check(!monitor.Incomplete && sum.Received4 >= size && sum.Sent4 >= size && sum.Received6 >= size && sum.Sent6 >= size,
+                protocol + " byte counters");
         }
 
         private static void CheckEstablishedFlows(TextWriter log)

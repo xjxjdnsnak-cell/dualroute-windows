@@ -71,7 +71,23 @@ namespace DualRoute
             }
         }
 
-        private static void ReadTcpTable(bool ipv6, Dictionary<int, TcpCounts> counts)
+        public static List<IPEndPoint> ServiceEndpoints(IEnumerable<string> paths)
+        {
+            var selected = new HashSet<string>(paths, StringComparer.OrdinalIgnoreCase);
+            var matched = new Dictionary<int, bool>();
+            var endpoints = new List<IPEndPoint>();
+            Action<int, IPAddress, int> collect = (pid, remote, port) =>
+            {
+                bool include;
+                if (!matched.TryGetValue(pid, out include)) matched[pid] = include = selected.Contains(ImagePath(pid));
+                if (include && port != 0) endpoints.Add(new IPEndPoint(remote, port));
+            };
+            ReadTcpTable(true, null, collect);
+            ReadTcpTable(false, null, collect);
+            return endpoints;
+        }
+
+        private static void ReadTcpTable(bool ipv6, Dictionary<int, TcpCounts> counts, Action<int, IPAddress, int> visit = null)
         {
             const int insufficientBuffer = 122;
             const int connectionsWithOwner = 4;
@@ -103,6 +119,12 @@ namespace DualRoute
                         if (IPAddress.IsLoopback(remote)) continue;
 
                         int process = Marshal.ReadInt32(row, ipv6 ? 52 : 20);
+                        if (visit != null)
+                        {
+                            int port = (ushort)IPAddress.NetworkToHostOrder(Marshal.ReadInt16(row, ipv6 ? 44 : 16));
+                            visit(process, remote, port);
+                            continue;
+                        }
                         TcpCounts count;
                         if (!counts.TryGetValue(process, out count)) counts.Add(process, count = new TcpCounts());
                         if (remote.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6) count.V6++;

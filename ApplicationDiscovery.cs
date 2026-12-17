@@ -108,6 +108,7 @@ namespace DualRoute
         {
             get
             {
+                if (String.Equals(Title, "dummyLayeredWnd", StringComparison.OrdinalIgnoreCase)) return main.FileName;
                 if (HasWindow && !String.Equals(Name, Title, StringComparison.CurrentCultureIgnoreCase)) return Title;
                 return main.Publisher.Length > 0 ? main.Publisher : main.FileName;
             }

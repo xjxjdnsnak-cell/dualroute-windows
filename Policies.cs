@@ -124,8 +124,22 @@ namespace DualRoute
             try
             {
                 document.Save(temporary);
-                if (File.Exists(Path)) File.Replace(temporary, Path, null);
-                else File.Move(temporary, Path);
+                if (!File.Exists(Path)) File.Move(temporary, Path);
+                else
+                {
+                    // A concurrent reader can briefly deny the delete access ReplaceFile needs.
+                    for (int attempt = 1; ; attempt++)
+                    {
+                        try { File.Replace(temporary, Path, null); break; }
+                        catch (IOException ex)
+                        {
+                            int error = ex.HResult & 0xffff;
+                            if (attempt > 3 || (error != 32 && error != 33 && error != 1175)
+                                || !File.Exists(temporary) || !File.Exists(Path)) throw;
+                            System.Threading.Thread.Sleep(20 * attempt);
+                        }
+                    }
+                }
             }
             finally
             {

@@ -13,8 +13,8 @@ using System.Windows.Markup;
 [assembly: AssemblyTitle("双栈")]
 [assembly: AssemblyProduct("双栈 · 应用网络")]
 [assembly: AssemblyDescription("按应用管理 IPv4 和 IPv6")]
-[assembly: AssemblyVersion("1.2.1.0")]
-[assembly: AssemblyFileVersion("1.2.1.0")]
+[assembly: AssemblyVersion("1.3.0.0")]
+[assembly: AssemblyFileVersion("1.3.0.0")]
 [assembly: TargetFramework(".NETFramework,Version=v4.8")]
 [assembly: DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
 
@@ -35,13 +35,23 @@ namespace DualRoute
                 account = identity.User.Value;
             }
             bool autostart = elevated && args.Contains("--enable");
+            bool monitorOnly = elevated && args.Contains("--monitor");
 
             try
             {
+                if (args.Length > 1 && args[0] == "--trial")
+                {
+                    if (!elevated) return TrialWindow.Failed;
+                    var trialApp = new Application { ShutdownMode = ShutdownMode.OnMainWindowClose };
+                    trialApp.Resources.MergedDictionaries.Add(Load<ResourceDictionary>("Theme.xaml"));
+                    var trial = new TrialWindow(args.Skip(1).Select(Profile.NormalizePath).Distinct(StringComparer.OrdinalIgnoreCase).ToArray());
+                    trialApp.Run(trial.Window);
+                    return trial.Result;
+                }
                 using (var instance = new Mutex(false, @"Local\DualRoute." + account))
                 {
                     bool owns;
-                    try { owns = instance.WaitOne(autostart ? 8000 : 0); }
+                    try { owns = instance.WaitOne(autostart || monitorOnly ? 8000 : 0); }
                     catch (AbandonedMutexException) { owns = true; }
                     if (!owns)
                     {
@@ -54,7 +64,7 @@ namespace DualRoute
                         var store = new ProfileStore(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DualRoute", "profiles.xml"));
                         var app = new Application { ShutdownMode = ShutdownMode.OnMainWindowClose };
                         app.Resources.MergedDictionaries.Add(Load<ResourceDictionary>("Theme.xaml"));
-                        return app.Run(new MainWindow(store, elevated, autostart).Window);
+                        return app.Run(new MainWindow(store, elevated, autostart, monitorOnly).Window);
                     }
                     finally { instance.ReleaseMutex(); }
                 }
