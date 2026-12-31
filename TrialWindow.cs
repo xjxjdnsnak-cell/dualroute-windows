@@ -26,7 +26,6 @@ namespace DualRoute
             files = paths;
             Result = Cancelled;
             Window = Launcher.Load<Window>("Trial.xaml");
-            Launcher.DarkTitlebar(Window);
             status = (TextBlock)Window.FindName("TrialStatus");
             stats = (TextBlock)Window.FindName("TrialStats");
             start = (Button)Window.FindName("StartTrial");

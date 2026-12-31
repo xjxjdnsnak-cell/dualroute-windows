@@ -10,6 +10,7 @@ using System.Security.Principal;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
@@ -312,7 +313,7 @@ namespace DualRoute
                     try
                     {
                         await Task.Delay(2600);
-                        Check(!((Button)main.FindName("Toggle")).IsEnabled, "empty rules prevent activation");
+                        Check(!((ToggleButton)main.FindName("Toggle")).IsEnabled, "empty rules prevent activation");
                         Capture(main, "01-empty.png");
                         await ChooseRunning(main, fixture, true);
                         Check(store.Load().Single().Path == fixturePath && store.Load().Single().Mode == Mode.Prefer6, "add app with the policy chosen in the picker");
@@ -325,13 +326,28 @@ namespace DualRoute
                         combo.SetCurrentValue(ComboBox.SelectedValueProperty, Mode.Only6);
                         await Task.Delay(180);
                         Check(store.Load().Single().Mode == Mode.Only6, "selection persists");
-                        Check(((Button)main.FindName("Toggle")).IsEnabled, "configured strategy enables activation");
+                        Check(((ToggleButton)main.FindName("Toggle")).IsEnabled, "configured strategy enables activation");
                         Capture(main, "03-rules.png");
                         var search = (TextBox)main.FindName("RuleSearch");
                         var rules = (ItemsControl)main.FindName("RuleList");
+                        var apps = (ListBox)main.FindName("SideApps");
+                        var rates = (ItemsControl)main.FindName("Rates");
+                        apps.SelectedIndex = 0;
+                        await Task.Delay(100);
+                        Check(((FrameworkElement)main.FindName("FileGroup")).IsVisible && rates.Items.Count == 1, "sidebar shows the selected application's files and traffic");
+                        Capture(main, "03-app.png");
+                        ((Button)main.FindName("TrafficPage")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                        await Task.Delay(100);
+                        Check(rates.IsVisible && !rules.IsVisible && rates.Items.Count == 1, "traffic page follows the rule list");
+                        Capture(main, "03-traffic.png");
+                        ((Button)main.FindName("Back")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                        Check(apps.SelectedIndex == 0 && rules.IsVisible, "back restores the app page");
+                        ((Button)main.FindName("Forward")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                        Check(apps.SelectedIndex < 0 && !rules.IsVisible, "forward restores the traffic page");
+                        ((Button)main.FindName("Back")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                         search.Text = "unmatched-" + Guid.NewGuid().ToString("N");
                         Check(rules.Items.Count == 0 && ((FrameworkElement)main.FindName("NoMatches")).IsVisible, "rule filter has a no-match view");
-                        Check(((Button)main.FindName("Toggle")).IsEnabled && store.Load().Single().Mode == Mode.Only6, "hidden rules remain enabled and saved");
+                        Check(((ToggleButton)main.FindName("Toggle")).IsEnabled && store.Load().Single().Mode == Mode.Only6, "hidden rules remain enabled and saved");
                         search.Text = Path.GetFileName(fixturePath).ToUpperInvariant();
                         Check(rules.Items.Count == 1, "find rule by executable");
                         ((Button)main.FindName("ClearSearch")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
@@ -340,12 +356,18 @@ namespace DualRoute
                         main.Height = main.MinHeight;
                         await Task.Delay(120);
                         Capture(main, "03-compact.png");
+                        var scroller = (ScrollViewer)main.FindName("RuleScroll");
+                        var first = (FrameworkElement)rules.ItemContainerGenerator.ContainerFromIndex(0);
+                        double bottom = first.TranslatePoint(new Point(0, first.ActualHeight), scroller).Y;
+                        Check(first.ActualHeight > 0 && bottom <= scroller.ActualHeight + 1, "one full rule fits at minimum window size");
                         Check(ChildControls<ComboBox>(main).Single().SelectedValue.Equals(Mode.Only6), "reloading a filtered rule preserves the policy");
 
                         await ChooseRunning(main, fixture, false);
                         Check(store.Load().Count == 1, "duplicate application is rejected");
                         await CheckDetails(main, fixturePath);
                         CheckHelp(main);
+                        apps.SelectedIndex = 0;
+                        await Task.Delay(100);
                         ChildControls<Button>(main).Single(button => button.Name == "RemoveRule").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                         Check(store.Load().Count == 0, "delete rule persists, status = " + ((TextBlock)main.FindName("Notice")).Text);
                         var undo = (Button)main.FindName("UndoRemove");
@@ -353,12 +375,24 @@ namespace DualRoute
                         undo.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                         Check(store.Load().Single().Mode == Mode.Only6 && !undo.IsVisible, "undo restores saved strategy");
                         Check(((TextBlock)main.FindName("StateLabel")).Text.Contains("暂停"), "saved is not active");
+                        Check(!((ToggleButton)main.FindName("Toggle")).IsChecked.Value && !((ToggleButton)main.FindName("Monitor")).IsChecked.Value, "both switches stay off while browsing");
+                        var controls = ChildControls<Button>((Grid)main.FindName("WindowControls")).ToArray();
+                        Check(controls.Length == 3, "three window controls");
+                        controls[2].RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                        await Task.Delay(350);
+                        Check(main.WindowState == WindowState.Maximized, "zoom maximizes");
+                        controls[2].RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                        await Task.Delay(350);
+                        Check(main.WindowState == WindowState.Normal, "zoom restores");
                         var trial = new TrialWindow(new[] { fixturePath });
                         trial.Window.Show();
                         await Task.Delay(160);
                         Capture(trial.Window, "06-trial.png");
-                        trial.Window.Close();
+                        ChildControls<Button>((Grid)trial.Window.FindName("WindowControls")).First().RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                        await Task.Delay(120);
+                        Check(!trial.Window.IsVisible, "red window button closes the trial");
                         Check(trial.Result != TrialWindow.Failed, "closing the trial before starting makes no changes");
+                        Report(log, "PASS sidebar navigation, traffic view, window controls and switch state");
                         Report(log, "PASS live WPF picker, window search, crosshair drag, add, policy edit, rule search, compact layout, file details, help, duplicates and removal");
                         main.Close();
                     }
@@ -481,6 +515,11 @@ namespace DualRoute
 
         private static async Task DragToWindow(Window picker, Button target, Process fixture)
         {
+            // Floating desktop widgets can obscure even an active picker. Keep the two
+            // test windows above them during the drag and verify both hit targets.
+            picker.Topmost = true;
+            picker.Activate();
+            await Task.Delay(150);
             var start = target.PointToScreen(new Point(target.ActualWidth / 2, target.ActualHeight / 2));
             WindowRect rectangle;
             Check(GetWindowRect(fixture.MainWindowHandle, out rectangle), "controlled fixture has native screen bounds");
@@ -489,13 +528,14 @@ namespace DualRoute
             AppWindow hit = ApplicationDiscovery.AtPoint(x, y, Launcher.ExePath);
             Check(hit != null && hit.Title == "双栈窗口识别测试", "window hit resolves the controlled window under the cursor");
             AppWindow buttonWindow = ApplicationDiscovery.AtPoint((int)start.X, (int)start.Y, "");
-            Check(buttonWindow != null && buttonWindow.Path == Launcher.ExePath, "drag starts on our picker window");
+            Check(buttonWindow != null && String.Equals(buttonWindow.Path, Launcher.ExePath, StringComparison.OrdinalIgnoreCase),
+                "drag starts on our picker window at " + start + " (active=" + picker.IsActive + ", window=" +
+                (buttonWindow == null ? "none" : Path.GetFileName(buttonWindow.Path)) + ")");
             ScreenPosition original;
             Check(GetCursorPos(out original), "remember user cursor");
             bool pressed = false;
             try
             {
-                picker.Activate();
                 Check(SetCursorPos((int)start.X, (int)start.Y), "move to own crosshair button");
                 await Task.Delay(80);
                 mouse_event(2, 0, 0, 0, UIntPtr.Zero);
@@ -514,6 +554,7 @@ namespace DualRoute
             {
                 if (pressed) mouse_event(4, 0, 0, 0, UIntPtr.Zero);
                 SetCursorPos(original.X, original.Y);
+                picker.Topmost = false;
             }
         }
 

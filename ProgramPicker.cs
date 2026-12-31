@@ -45,7 +45,6 @@ namespace DualRoute
             this.rulesActive = rulesActive;
             window = Launcher.Load<Window>("ProgramPicker.xaml");
             window.Owner = owner;
-            Launcher.DarkTitlebar(window);
             programs = Find<ListBox>("Programs");
             confirm = Find<Button>("Confirm");
             target = Find<Button>("TargetWindow");
