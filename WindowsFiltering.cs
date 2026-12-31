@@ -23,7 +23,13 @@ namespace DualRoute
         }
     }
 
-    internal sealed class WfpSession : IDisposable
+    internal interface IRuleSession : IDisposable
+    {
+        bool ClosedCleanly { get; }
+        void Apply(Dictionary<string, Family> rules);
+    }
+
+    internal sealed class WfpSession : IRuleSession
     {
         private static readonly Guid ProductSublayer = new Guid("62cf0372-5bb3-4088-8e27-4b1316e18ade");
         private static readonly Guid Connect4 = new Guid("c38d57d1-05a7-4c33-904f-7fbceee60e82");
@@ -192,6 +198,7 @@ namespace DualRoute
             if (result != 0) throw new WfpException(operation, result);
         }
 
+        public bool ClosedCleanly { get { return engine.ClosedCleanly; } }
         public void Dispose() { engine.Dispose(); }
     }
 
@@ -303,7 +310,12 @@ namespace DualRoute
         public sealed class EngineHandle : SafeHandleZeroOrMinusOneIsInvalid
         {
             public EngineHandle() : base(true) { }
-            protected override bool ReleaseHandle() { return FwpmEngineClose0(handle) == 0; }
+            public bool ClosedCleanly { get; private set; }
+            protected override bool ReleaseHandle()
+            {
+                ClosedCleanly = FwpmEngineClose0(handle) == 0;
+                return ClosedCleanly;
+            }
         }
 
         [DllImport("fwpuclnt.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]

@@ -8,6 +8,7 @@ using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Threading;
 using Microsoft.Win32;
 
 namespace DualRoute
@@ -26,12 +27,16 @@ namespace DualRoute
         private readonly ComboBox policy;
         private readonly Dictionary<string, Mode> configured;
         private readonly bool rulesActive;
+        private readonly Func<bool> closeUnconfirmed;
         private readonly TextBox host, port;
         private readonly Button test, trial;
         private readonly TextBlock result, trialHint;
         private List<ServiceTarget> suggestions = new List<ServiceTarget>();
         private int suggestion, revision;
         private AppCandidate previewed;
+        private ServiceScope scope;
+        private bool filling, suggested, validating;
+        private readonly DispatcherTimer expiry = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3) };
         public Mode ChosenMode { get { return (Mode)policy.SelectedValue; } }
         private AppCandidate[] available;
         private Dictionary<string, ProcessNetwork.TcpCounts> counts;
@@ -40,9 +45,10 @@ namespace DualRoute
         private bool targeting;
         private bool closed;
 
-        public ProgramPicker(Window owner, IEnumerable<Profile> profiles, bool rulesActive)
+        public ProgramPicker(Window owner, IEnumerable<Profile> profiles, bool rulesActive, Func<bool> closeUnconfirmed)
         {
             this.rulesActive = rulesActive;
+            this.closeUnconfirmed = closeUnconfirmed;
             window = Launcher.Load<Window>("ProgramPicker.xaml");
             window.Owner = owner;
             programs = Find<ListBox>("Programs");
@@ -62,7 +68,7 @@ namespace DualRoute
             test = Find<Button>("TestService");
             trial = Find<Button>("TryIPv6");
             host.TextChanged += (sender, args) => ClearResult();
-            port.TextChanged += (sender, args) => ClearResult();
+            port.TextChanged += (sender, args) => ClearResult(suggested);
             test.Click += async (sender, args) => await TestService();
             trial.Click += async (sender, args) => await RunTrial();
             Find<Button>("NextService").Click += (sender, args) =>
@@ -110,10 +116,18 @@ namespace DualRoute
                 else return;
                 args.Handled = true;
             };
-            window.Closed += (sender, args) => { closed = true; revision++; CancelTargeting(); };
+            expiry.Tick += async (sender, args) =>
+            {
+                if (scope == null || validating) return;
+                validating = true;
+                try { await CheckScope(revision); }
+                finally { validating = false; }
+            };
+            window.Closed += (sender, args) => { closed = true; revision++; expiry.Stop(); CancelTargeting(); };
             window.Loaded += async (sender, args) =>
             {
                 search.Focus();
+                expiry.Start();
                 await LoadCatalog();
             };
         }
@@ -167,6 +181,7 @@ namespace DualRoute
             if (previewed != app)
             {
                 previewed = app;
+                scope = null;
                 revision++;
                 if (app != null) PrepareTests(app);
             }
@@ -207,13 +222,16 @@ namespace DualRoute
             ClearResult();
             Find<TextBlock>("ServiceSource").Text = "可手动填写域名和端口，或使用应用的服务地址。";
             bool conflict = rulesActive && app.Programs.Any(file => configured.ContainsKey(file.Path)
-                && configured[file.Path] != Mode.Only6 && configured[file.Path] != Mode.Windows);
-            trial.IsEnabled = !conflict;
-            trialHint.Text = conflict ? "已有策略可能冲突，请先暂停规则再试用。" : "临时仅用 IPv6，操作目标应用以检查实际收发。可能中断传输。";
+                && configured[file.Path] != Mode.Only6 && configured[file.Path] != Mode.Windows && configured[file.Path] != Mode.Automatic);
+            trial.IsEnabled = !conflict && !closeUnconfirmed();
+            trialHint.Text = closeUnconfirmed() ? "尚未确认规则撤销，请退出双栈后核对。" :
+                conflict ? "已有策略可能冲突，请先暂停规则再试用。" : "临时仅用 IPv6，操作目标应用以检查实际收发。可能中断传输。";
             int current = revision;
             await Task.Delay(250);
             if (closed || current != revision) return;
             List<ServiceTarget> targets;
+            var source = await Task.Run(() => new ServiceScope(app));
+            if (closed || current != revision) return;
             try { targets = await Task.Run(() => ServiceTarget.Suggest(app)); }
             catch (Exception) { targets = new List<ServiceTarget>(); }
             if (closed || current != revision) return;
@@ -222,6 +240,8 @@ namespace DualRoute
                 Find<TextBlock>("ServiceSource").Text = "未识别到服务地址，可手动输入或直接试用。";
                 return;
             }
+            scope = source;
+            if (!await CheckScope(current)) return;
             suggestions = targets;
             suggestion = 0;
             Find<Button>("NextService").Visibility = targets.Count > 1 ? Visibility.Visible : Visibility.Collapsed;
@@ -231,31 +251,62 @@ namespace DualRoute
         private void UseSuggestion()
         {
             var target = suggestions[suggestion];
+            filling = true;
             host.Text = target.Host;
             host.CaretIndex = 0;
             port.Text = target.Port.ToString();
+            filling = false;
+            suggested = true;
             Find<TextBlock>("ServiceSource").Text = target.Source;
         }
 
-        private void ClearResult()
+        private async Task<bool> CheckScope(int current)
         {
+            var source = scope;
+            bool valid = source == null || await Task.Run(() => source.Valid());
+            if (closed || current != revision || source != scope) return false;
+            if (valid) return true;
+            if (suggested) host.Clear();
+            ClearResult();
+            result.Text = "候选或测试已过期，或网络及程序有变化。请重新选择或手动核对地址。";
+            return false;
+        }
+
+        private void ClearResult(bool retainCandidate = false)
+        {
+            if (!filling && !retainCandidate)
+            {
+                suggested = false;
+                scope = null;
+                suggestions.Clear();
+                Find<Button>("NextService").Visibility = Visibility.Collapsed;
+            }
             revision++;
             test.IsEnabled = !String.IsNullOrWhiteSpace(host.Text);
             Find<TextBlock>("HostHint").Visibility = host.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
-            Find<TextBlock>("ServiceSource").Text = "手动指定服务地址和 TCP 端口。";
+            if (!retainCandidate) Find<TextBlock>("ServiceSource").Text = "手动指定服务地址和 TCP 端口。";
             result.Text = "由双栈主动发起 IPv6 握手，不改变应用规则。";
             result.Foreground = (System.Windows.Media.Brush)window.FindResource("Quiet");
         }
 
         private async Task TestService()
         {
+            var app = previewed;
+            if (app == null) return;
             int current = ++revision;
             test.IsEnabled = false;
             result.Text = "正在尝试 IPv6 连接…";
+            if (scope == null)
+            {
+                var source = await Task.Run(() => new ServiceScope(app));
+                if (closed || current != revision) return;
+                scope = source;
+            }
+            if (!await CheckScope(current)) return;
             string message;
             try { message = await ServiceTarget.Test(host.Text, port.Text); }
             catch (Exception) { message = "测试未完成，请检查网络或换一个地址。"; }
-            if (closed || current != revision) return;
+            if (closed || current != revision || !await CheckScope(current)) return;
             result.Text = message;
             result.Foreground = (System.Windows.Media.Brush)window.FindResource(message.StartsWith("IPv6 握手成功") ? "Mint" : "Warn");
             test.IsEnabled = true;
@@ -263,6 +314,12 @@ namespace DualRoute
 
         private async Task RunTrial()
         {
+            if (closeUnconfirmed())
+            {
+                trial.IsEnabled = false;
+                trialHint.Text = "尚未确认规则撤销，请退出双栈后核对。";
+                return;
+            }
             var app = previewed;
             if (app == null) return;
             string[] files = app.Programs.Select(file => file.Path).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
@@ -282,7 +339,11 @@ namespace DualRoute
                 using (var process = Process.Start(request))
                 {
                     await Task.Run(() => process.WaitForExit());
-                    if (!closed && previewed == app) trialHint.Text = TrialWindow.Outcome(process.ExitCode);
+                    if (!closed && previewed == app)
+                    {
+                        trialHint.Text = TrialWindow.Outcome(process.ExitCode);
+                        if (process.ExitCode == TrialWindow.CloseUnconfirmed) trial.IsEnabled = false;
+                    }
                 }
             }
             catch (Win32Exception ex)

@@ -96,7 +96,7 @@
                                             <ContentControl DockPanel.Dock="Right" Content="{Binding}" ContentTemplate="{StaticResource FileCounts}" Foreground="{StaticResource Ink}" VerticalAlignment="Center" ToolTip="已建立的 TCP 连接数，包含空闲和入站连接"/>
                                             <TextBlock Text="{Binding Label}" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,0,12,0"/>
                                         </DockPanel>
-                                        <TextBlock Text="找不到文件，请重新添加应用。" Foreground="{StaticResource Warn}" Visibility="{Binding Missing}" Margin="0,0,0,4"/>
+                                        <TextBlock Text="文件缺失或已变化，请核对后重新启用。" Foreground="{StaticResource Warn}" Visibility="{Binding Missing}" Margin="0,0,0,4"/>
                                         <TextBox Text="{Binding Path, Mode=OneWay}" IsReadOnly="True" TextWrapping="Wrap" Background="Transparent" BorderBrush="Transparent" FontSize="13"
                                                  Foreground="{StaticResource Muted}" Padding="0,1" AutomationProperties.Name="程序路径" ToolTip="可选中并复制完整路径"/>
                                         <WrapPanel Margin="0,6,0,0" TextElement.FontSize="13">

@@ -28,7 +28,7 @@
                           Data="M 9,3 Q 10,1 11,3 L 18,16 Q 19,18 17,18 H 3 Q 1,18 2,16 Z M 10,8 V 11 M 10,14 V 14.3"
                           StrokeThickness="1.7" StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
                     <TextBlock TextWrapping="Wrap" LineHeight="20">
-                        <Run Foreground="{StaticResource Warn}" FontWeight="SemiBold">现有传输可能中断。</Run><Run>试用期间，双栈会阻止下列程序的 IPv4 出站连接。到时或提前结束后，双栈会撤销临时规则，不保存策略。</Run>
+                        <Run Foreground="{StaticResource Warn}" FontWeight="SemiBold">现有传输可能中断。</Run><Run>试用将阻止下列程序的 IPv4 出站连接。结束后仅撤销试用规则，已中断的连接可能需要手动重试。</Run>
                     </TextBlock>
                 </DockPanel>
             </Border>

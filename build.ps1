@@ -19,7 +19,8 @@ foreach ($resource in 'Theme.xaml','MainWindow.xaml','ProgramPicker.xaml','RuleD
 $sources = (Get-ChildItem -LiteralPath $PSScriptRoot -Filter '*.cs').FullName
 
 if ($Smoke) {
-    & $compiler /target:exe /main:DualRoute.Smoke "/out:$bin\DualRoute.Smoke.exe" @compile @sources "$PSScriptRoot\checks\Smoke.cs"
+    $checks = (Get-ChildItem -LiteralPath "$PSScriptRoot\checks" -Filter '*.cs').FullName
+    & $compiler /target:exe /main:DualRoute.Smoke "/out:$bin\DualRoute.Smoke.exe" @compile @sources @checks
 } else {
     & $compiler /target:winexe /main:DualRoute.Launcher "/out:$bin\DualRoute.exe" @compile @sources
 }

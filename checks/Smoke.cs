@@ -37,7 +37,8 @@ namespace DualRoute
                 stream.AutoFlush = true;
                 try
                 {
-                    if (suite == "--gui") return Gui(stream);
+                    if (suite == "--gui") return Gui(stream, args.Contains("--no-input"));
+                    if (suite == "--lab") { PolicyScenarios.Run(stream); LoopbackLab.Run(stream); return 0; }
                     if (suite == "--traffic") { CheckTraffic(stream); return 0; }
                     if (suite == "--wfp") LiveWfp(stream);
                     else Basic(stream);
@@ -59,6 +60,15 @@ namespace DualRoute
             var six = new ProbeSnapshot(new int?[] { null, null }, new int?[] { 30, null });
             var four = new ProbeSnapshot(new int?[] { 30, null }, new int?[] { null, null });
             var down = new ProbeSnapshot(new int?[] { null, null }, new int?[] { null, null });
+            var crossed = new ProbeSnapshot(new int?[] { 19, null }, new int?[] { null, 155 });
+            var previousFamilies = new[] { Family.Any, Family.IPv4, Family.IPv6 };
+            var choices = previousFamilies.Select(previous => Policy.Select(Mode.Automatic, crossed, previous)).ToArray();
+            Report(log, "Crossed [19,-] / [-,155], previous Any/IPv4/IPv6 => " + String.Join("/", choices));
+            Check(choices.All(family => family == Family.Any), "disjoint successes must release all previous restrictions");
+            Check(Policy.Select(Mode.Automatic, four, Family.IPv6) == Family.IPv4 &&
+                Policy.Select(Mode.Automatic, six, Family.IPv4) == Family.IPv6, "single-family public reachability");
+            Check(Policy.Select(Mode.Only4, crossed, Family.Any) == Family.IPv4 &&
+                Policy.Select(Mode.Only6, crossed, Family.Any) == Family.IPv6, "manual restrictions survive disjoint successes");
             Check(Policy.Select(Mode.Automatic, dual, Family.IPv6) == Family.IPv4, "automatic compares paired latency");
             Check(Policy.Select(Mode.Automatic, partial, Family.IPv6) == Family.IPv4, "automatic values probe coverage");
             Check(Policy.Select(Mode.Automatic, near, Family.IPv4) == Family.IPv4, "automatic has hysteresis");
@@ -72,7 +82,11 @@ namespace DualRoute
             Check(Policy.Select(Mode.Only4, six, Family.Any) == Family.IPv4, "forced IPv4");
             Check(Policy.Select(Mode.Only6, four, Family.Any) == Family.IPv6, "forced IPv6");
             Check(Policy.Select(Mode.Windows, dual, Family.IPv4) == Family.Any, "follow Windows");
-            Report(log, "PASS 13 policy assertions");
+            Report(log, "PASS policy selection including disjoint targets");
+            DnsTests.Run();
+            TrialSafetyTests.Run();
+            ReliabilityTests.Run();
+            Report(log, "PASS DNS and per-app evidence, expiry, preference stability, failed updates, replacement and trial lifecycle (fake sessions)");
 
             var exclusions = WfpSession.AppConditions(IntPtr.Zero, false)
                 .Single(condition => condition.Match == Native.Match.FlagsNoneSet).Value.Data.ToInt64();
@@ -151,7 +165,8 @@ namespace DualRoute
             result = Native.FwpmEngineOpen0(null, Native.AuthWinnt, IntPtr.Zero, ref data, out engine);
             Check(result == 0, "open Windows filtering platform " + result);
             using (engine) { Check(!engine.IsInvalid, "filter engine handle"); }
-            Report(log, "PASS WFP structure layout, native engine open, native App ID resolution");
+            Check(engine.ClosedCleanly, "native empty session close receipt");
+            Report(log, "PASS WFP structure layout, empty engine open/close, native App ID resolution (no filters)");
 
             var results = NetworkProbe.Measure().GetAwaiter().GetResult();
             Report(log, "Live TCP 443 probe: IPv4 " + Format(results.Samples4) + "; IPv6 " + Format(results.Samples6));
@@ -227,10 +242,6 @@ namespace DualRoute
             Check(live.Length > 0 && live.Any(app => app.HasWindow && app.Icon != null), "live Windows catalog includes window applications with icons");
             var paths = live.SelectMany(app => app.Programs.Select(program => program.Path)).ToArray();
             Check(paths.Length == paths.Distinct(StringComparer.OrdinalIgnoreCase).Count(), "every live executable is in a single catalog row");
-            var liveSteam = live.FirstOrDefault(app => app.Name == "Steam");
-            if (liveSteam != null) Report(log, "Live Steam catalog: " + String.Join(", ", liveSteam.Programs.Select(program => program.FileName)));
-            foreach (var netdisk in live.Where(app => app.Name == "百度网盘"))
-                Report(log, "Live Netdisk catalog: " + String.Join(", ", netdisk.Programs.Select(program => program.FileName)));
             Report(log, "PASS grouped app identity, window title search, conservative association, and live icon catalog");
         }
 
@@ -292,7 +303,7 @@ namespace DualRoute
             }
         }
 
-        private static int Gui(TextWriter log)
+        private static int Gui(TextWriter log, bool noInput)
         {
             string path = Path.Combine(Output, "gui-" + Guid.NewGuid().ToString("N") + ".xml");
             string fixturePath = Path.Combine(Output, "PickerWindowFixture.exe");
@@ -315,7 +326,7 @@ namespace DualRoute
                         await Task.Delay(2600);
                         Check(!((ToggleButton)main.FindName("Toggle")).IsEnabled, "empty rules prevent activation");
                         Capture(main, "01-empty.png");
-                        await ChooseRunning(main, fixture, true);
+                        await ChooseRunning(main, fixture, true, noInput);
                         Check(store.Load().Single().Path == fixturePath && store.Load().Single().Mode == Mode.Prefer6, "add app with the policy chosen in the picker");
 
                         var combo = ChildControls<ComboBox>(main).Single();
@@ -323,6 +334,10 @@ namespace DualRoute
                         await Task.Delay(150);
                         Check(combo.Items.Count == 6 && combo.IsDropDownOpen, "strategy menu exposes six policies");
                         combo.IsDropDownOpen = false;
+                        combo.SetCurrentValue(ComboBox.SelectedValueProperty, Mode.Automatic);
+                        await Task.Delay(100);
+                        Check(store.Load().Single().Mode == Mode.Automatic && !((ToggleButton)main.FindName("Toggle")).IsEnabled,
+                            "automatic-only group is advisory without elevation or filters");
                         combo.SetCurrentValue(ComboBox.SelectedValueProperty, Mode.Only6);
                         await Task.Delay(180);
                         Check(store.Load().Single().Mode == Mode.Only6, "selection persists");
@@ -335,6 +350,12 @@ namespace DualRoute
                         apps.SelectedIndex = 0;
                         await Task.Delay(100);
                         Check(((FrameworkElement)main.FindName("FileGroup")).IsVisible && rates.Items.Count == 1, "sidebar shows the selected application's files and traffic");
+                        var diagnosis = (TextBlock)main.FindName("Diagnosis");
+                        Check(diagnosis.Text.Contains("任务结果未知"), "no inferred business success");
+                        ((Button)main.FindName("TaskFailed")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                        Check(diagnosis.Text.Contains("任务失败"), "task outcome is independent of traffic");
+                        ((Button)main.FindName("TaskCompleted")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                        Check(diagnosis.Text.Contains("任务已完成"), "explicit task success");
                         Capture(main, "03-app.png");
                         ((Button)main.FindName("TrafficPage")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                         await Task.Delay(100);
@@ -393,7 +414,8 @@ namespace DualRoute
                         Check(!trial.Window.IsVisible, "red window button closes the trial");
                         Check(trial.Result != TrialWindow.Failed, "closing the trial before starting makes no changes");
                         Report(log, "PASS sidebar navigation, traffic view, window controls and switch state");
-                        Report(log, "PASS live WPF picker, window search, crosshair drag, add, policy edit, rule search, compact layout, file details, help, duplicates and removal");
+                        Report(log, "PASS live WPF picker, window search, " + (noInput ? "list selection (no mouse), " : "crosshair drag, ") +
+                            "add, policy edit, app diagnosis, rule search, compact layout, file details, help, duplicates and removal");
                         main.Close();
                     }
                     catch (Exception ex)
@@ -430,7 +452,7 @@ namespace DualRoute
             return new Application().Run(fixture);
         }
 
-        private static async Task ChooseRunning(Window main, Process fixture, bool drag)
+        private static async Task ChooseRunning(Window main, Process fixture, bool drag, bool noInput = false)
         {
             Exception error = null;
             var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(150) };
@@ -454,7 +476,7 @@ namespace DualRoute
                     search.Text = "窗口识别测试";
                     Check(list.Items.Count == 1 && list.Items[0] == first, "find fixture by visible window title");
                     timer.Stop();
-                    if (drag) await DragToWindow(picker, target, fixture);
+                    if (drag && !noInput) await DragToWindow(picker, target, fixture);
                     else list.SelectedItem = first;
                     Check(list.SelectedItem == first, "select exact app (rather than using the visible window title as an executable)");
                     Check(((Button)picker.FindName("Confirm")).IsEnabled, "valid result enables confirmation");
@@ -463,7 +485,7 @@ namespace DualRoute
                     if (drag)
                     {
                         var steam = list.Items.OfType<AppCandidate>().FirstOrDefault(app => app.Name == "Steam" && app.Programs.Length > 1);
-                        if (steam != null)
+                        if (steam != null && !noInput)
                         {
                             search.Text = "Steam";
                             list.SelectedItem = steam;
@@ -472,7 +494,6 @@ namespace DualRoute
                             var serviceHost = (TextBox)picker.FindName("ServiceHost");
                             for (int retry = 0; retry < 40 && serviceHost.Text.Length == 0; retry++) await Task.Delay(100);
                             Check(serviceHost.Text.Length > 0, "suggest a test target for Steam");
-                            Capture(picker, "02-steam-app.png");
                             search.Text = "窗口识别测试";
                             list.SelectedItem = first;
                         }
