@@ -34,7 +34,7 @@ namespace DualRoute
             new PolicyChoice(Mode.Prefer4, "IPv4 优先", "连续探测确认后限制为 IPv4，只有 IPv6 可达时限制为 IPv6。可能中断连接。"),
             new PolicyChoice(Mode.Prefer6, "IPv6 优先", "连续探测确认后限制为 IPv6，只有 IPv4 可达时限制为 IPv4。可能中断连接。"),
             new PolicyChoice(Mode.Only4, "仅 IPv4", "始终阻止该程序的 IPv6 出站连接，保留本机回环。"),
-            new PolicyChoice(Mode.Only6, "仅 IPv6", "始终阻止该程序的 IPv4 出站连接，保留本机回环。"),
+            new PolicyChoice(Mode.Only6, "仅 IPv6", "规则生效时阻止该程序的 IPv4 出站，保留回环。退出或规则失效将解除限制，代理及隧道可能另行计费。"),
             new PolicyChoice(Mode.Windows, "跟随 Windows", "由应用和 Windows 按平时的方式选择地址。"),
         };
     }

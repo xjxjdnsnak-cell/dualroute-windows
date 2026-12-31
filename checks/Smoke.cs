@@ -39,9 +39,11 @@ namespace DualRoute
                 {
                     if (suite == "--gui") return Gui(stream, args.Contains("--no-input"));
                     if (suite == "--lab") { PolicyScenarios.Run(stream); LoopbackLab.Run(stream); return 0; }
+                    if (suite == "--quality-lab") { QualityLab.Run(stream); return 0; }
                     if (suite == "--traffic") { CheckTraffic(stream); return 0; }
                     if (suite == "--wfp") LiveWfp(stream);
-                    else Basic(stream);
+                    else if (suite == "--basic" || suite == "--live-basic") Basic(stream, suite == "--live-basic");
+                    else throw new ArgumentException("Unknown smoke suite");
                     return 0;
                 }
                 catch (Exception ex)
@@ -52,7 +54,7 @@ namespace DualRoute
             }
         }
 
-        private static void Basic(TextWriter log)
+        private static void Basic(TextWriter log, bool live)
         {
             var dual = new ProbeSnapshot(new int?[] { 15, 30 }, new int?[] { 45, 60 });
             var partial = new ProbeSnapshot(new int?[] { 15, 30 }, new int?[] { 2, null });
@@ -86,6 +88,10 @@ namespace DualRoute
             DnsTests.Run();
             TrialSafetyTests.Run();
             ReliabilityTests.Run();
+            UsageTests.Run();
+            TransferTests.Run(Output);
+            Report(log, "PASS strict authorization, fallback accounting, quality history and verified loopback GET");
+            Report(log, "PASS opt-in usage, rates, persistence and budget alert");
             Report(log, "PASS DNS and per-app evidence, expiry, preference stability, failed updates, replacement and trial lifecycle (fake sessions)");
 
             var exclusions = WfpSession.AppConditions(IntPtr.Zero, false)
@@ -168,15 +174,18 @@ namespace DualRoute
             Check(engine.ClosedCleanly, "native empty session close receipt");
             Report(log, "PASS WFP structure layout, empty engine open/close, native App ID resolution (no filters)");
 
-            var results = NetworkProbe.Measure().GetAwaiter().GetResult();
-            Report(log, "Live TCP 443 probe: IPv4 " + Format(results.Samples4) + "; IPv6 " + Format(results.Samples6));
+            if (live)
+            {
+                var results = NetworkProbe.Measure().GetAwaiter().GetResult();
+                Report(log, "Live TCP 443 probe: IPv4 " + Format(results.Samples4) + "; IPv6 " + Format(results.Samples6));
+                if (results.Samples4[0].HasValue) CheckConnectionCount("223.5.5.5", false);
+                if (results.Samples6[0].HasValue) CheckConnectionCount("2400:3200::1", true);
+            }
             TestDiscovery(log);
             TestNetdisk(log);
             CheckServiceTest(log);
             Check(ProcessNetwork.ReadConnections(new[] { Launcher.ExePath }).ContainsKey(Launcher.ExePath), "read both TCP tables");
-            if (results.Samples4[0].HasValue) CheckConnectionCount("223.5.5.5", false);
-            if (results.Samples6[0].HasValue) CheckConnectionCount("2400:3200::1", true);
-            Report(log, "PASS process picker source and both TCP tables, including counts for reachable live sessions");
+            Report(log, "PASS process picker source and both TCP tables" + (live ? " (public probes enabled)" : " (no public probes)"));
         }
 
         private static void CheckServiceTest(TextWriter log)
@@ -326,6 +335,20 @@ namespace DualRoute
                         await Task.Delay(2600);
                         Check(!((ToggleButton)main.FindName("Toggle")).IsEnabled, "empty rules prevent activation");
                         Capture(main, "01-empty.png");
+                        Check(((CheckBox)main.FindName("PublicProbes")).IsChecked == false &&
+                            !((Button)main.FindName("ProbeButton")).IsEnabled, "public probes off until consent");
+                        var download = new DownloadWindow(main, new TransferEngine()).Window;
+                        download.Show();
+                        await Task.Delay(180);
+                        Check(ChildControls<RadioButton>(download).Single(b => b.IsChecked == true).Content.ToString() == "严格 IPv6" &&
+                            ChildControls<CheckBox>(download).All(b => b.IsChecked == false), "strict download by default");
+                        Capture(download, "07-download.png");
+                        download.Close();
+                        var usage = UsageWindow.Create(main, new UsageLedger(Path.Combine(Output, Guid.NewGuid().ToString("N"))), fixturePath, "Fixture");
+                        usage.Show();
+                        await Task.Delay(180);
+                        Capture(usage, "08-usage.png");
+                        usage.Close();
                         await ChooseRunning(main, fixture, true, noInput);
                         Check(store.Load().Single().Path == fixturePath && store.Load().Single().Mode == Mode.Prefer6, "add app with the policy chosen in the picker");
 

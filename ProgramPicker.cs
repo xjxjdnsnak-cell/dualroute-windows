@@ -285,7 +285,7 @@ namespace DualRoute
             test.IsEnabled = !String.IsNullOrWhiteSpace(host.Text);
             Find<TextBlock>("HostHint").Visibility = host.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
             if (!retainCandidate) Find<TextBlock>("ServiceSource").Text = "手动指定服务地址和 TCP 端口。";
-            result.Text = "由双栈主动发起 IPv6 握手，不改变应用规则。";
+            result.Text = "仅测试 IPv6 握手。域名解析可能产生 IPv4 费用，节费时请直接填 IPv6 地址。";
             result.Foreground = (System.Windows.Media.Brush)window.FindResource("Quiet");
         }
 

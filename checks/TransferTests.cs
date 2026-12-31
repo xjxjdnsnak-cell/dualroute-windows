@@ -1,0 +1,172 @@
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace DualRoute
+{
+    internal static class TransferTests
+    {
+        private static void Check(bool ok, string message)
+        {
+            if (!ok) throw new InvalidOperationException(message);
+        }
+
+        private static void Rejected(Action action)
+        {
+            try { action(); }
+            catch (ArgumentException) { return; }
+            throw new InvalidOperationException("Unsafe transfer accepted");
+        }
+
+        private static void Add(ServiceQuality q, Family family, DateTime now, params double[] rates)
+        {
+            foreach (double mbps in rates)
+                q.Record(new TransferResult { Used = family, Success = mbps > 0, Bytes = 1000000,
+                    ElapsedMs = mbps > 0 ? 1000 / mbps : 1000 }, now);
+        }
+
+        internal static void Run(string dir)
+        {
+            var now = DateTime.UtcNow;
+            var q = new ServiceQuality();
+            var r = new TransferRequest { ExpectedBytes = 1000000000, Budget4 = 3000000000L,
+                Mode = TransferMode.Performance, MinimumBytesPerSecond = 1000000, UnitPrice4 = 3,
+                MaximumFallbackCost = 3, AllowPaid4 = true, Service = "images" };
+            string why;
+            Check(q.Choose(r, 0, now, out why) == Family.Any, "cold default");
+            Add(q, Family.IPv4, now, 100, 100, 0.1);
+            Check(q.Choose(r, 0, now, out why) == Family.Any, "no unauthorized exploration");
+            Add(q, Family.IPv6, now, 80, 80, 1000);
+            Check(q.Choose(r, 0, now, out why) == Family.IPv4, "median removes outliers");
+            r.Mode = TransferMode.Economy;
+            Check(q.Choose(r, 0, now, out why) == Family.IPv6, "80 free over 100 paid");
+            Add(q, Family.IPv6, now, 0.1);
+            Check(q.Choose(r, 0, now, out why) == Family.IPv6, "one dip");
+            Add(q, Family.IPv6, now, 0);
+            Check(q.Choose(r, 0, now, out why) == Family.IPv4, "two dips and prior consent");
+            r.AllowPaid4 = false;
+            Check(q.Choose(r, 0, now, out why) == Family.IPv6, "no authorization");
+            r.AllowPaid4 = true;
+            r.MaximumFallbackCost = 2.99m;
+            Check(q.Choose(r, 0, now, out why) == Family.IPv6, "cost ceiling");
+            r.MaximumFallbackCost = 3;
+            Check(q.Choose(r, 2000000001, now, out why) == Family.IPv6, "whole file reservation");
+            q.ReserveFallback(); // Cancelled after reserving. No reliable quality observation.
+            Check(q.Choose(r, 1000000000, now, out why) == Family.IPv4, "second attempt");
+            q.ReserveFallback(); // HTTP 403. May carry billable bytes, excluded from learning.
+            Check(q.Choose(r, 2000000000, now, out why) == Family.IPv6, "review after two attempts");
+            Add(q, Family.IPv6, now, 0);
+            Check(q.Choose(r, 2000000000, now, out why) == Family.IPv4, "review completed");
+            r.Mode = TransferMode.Strict6;
+            Check(q.Choose(r, 0, now, out why) == Family.IPv6, "strict beats budget");
+            r.Mode = TransferMode.Performance;
+            Check(q.Choose(r, 0, now.AddMinutes(10), out why) == Family.Any, "stale evidence");
+            Add(q, Family.IPv4, now, 100, 100, 100);
+            Add(q, Family.IPv6, now, 79, 79, 79);
+            Check(q.Choose(r, 0, now, out why) == Family.IPv4, "select fast family");
+            Add(q, Family.IPv6, now, 130, 130, 130, 130);
+            Check(q.Choose(r, 0, now, out why) == Family.IPv4, "hysteresis");
+            Add(q, Family.IPv6, now, 150, 150, 150, 150);
+            Check(q.Choose(r, 0, now, out why) == Family.IPv6, "material reversal");
+            Add(q, Family.IPv6, now, 0);
+            Check(q.Choose(r, 0, now, out why) == Family.Any, "recent failure releases preference");
+
+            r.Target = new Uri("https://service.invalid/test");
+            r.Output = Path.Combine(dir, Guid.NewGuid().ToString("N") + ".bin");
+            Rejected(() => TransferEngine.Validate(r));
+            r.DirectConfirmed = true;
+            Rejected(() => TransferEngine.Validate(r));
+            r.DnsConfirmed = true;
+            r.AllowPaid4 = false;
+            Rejected(() => TransferEngine.Validate(r));
+            r.Mode = TransferMode.Strict6;
+            Rejected(() => TransferEngine.Validate(r));
+            r.Pin6 = "::ffff:127.0.0.1";
+            Rejected(() => TransferEngine.Validate(r));
+            r.Pin6 = "::1";
+            TransferEngine.Validate(r);
+            var engine = new TransferEngine();
+            engine.Invalidate();
+            Rejected(() => engine.Run(r)); // stale consent, no connection
+            r.Pin6 = "";
+            r.Target = new Uri("https://[::ffff:127.0.0.1]/");
+            Rejected(() => TransferEngine.Validate(r));
+            r.Target = new Uri("https://[::1]/");
+            r.Output = @"\\host\share\test";
+            Rejected(() => TransferEngine.Validate(r));
+            VerifyGet(dir, 200, true);
+            VerifyGet(dir, 200, false);
+            VerifyGet(dir, 302, true);
+            CheckJobClose();
+        }
+
+        private static void CheckJobClose()
+        {
+            // This child has no URL. It waits on its own stdin, just as it does
+            // before the real downloader has attached it to the job.
+            var info = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "curl.exe"), "-q --config -")
+            {
+                WorkingDirectory = Environment.SystemDirectory, RedirectStandardInput = true,
+                UseShellExecute = false, CreateNoWindow = true
+            };
+            using (var child = Process.Start(info))
+            {
+                try
+                {
+                    using (var job = new TransferJob())
+                    {
+                        job.Attach(child);
+                        Check(!child.WaitForExit(150), "worker must wait for input");
+                    }
+                    Check(child.WaitForExit(3000), "job close must terminate pending worker");
+                }
+                finally { child.StandardInput.Close(); }
+            }
+        }
+
+        private static void VerifyGet(string directory, int status, bool correctHash)
+        {
+            var server = new TcpListener(IPAddress.IPv6Loopback, 0);
+            server.Start();
+            int port = ((IPEndPoint)server.LocalEndpoint).Port;
+            var uri = new Uri("http://localhost:" + port + "/file?x=1&y=2");
+            string output = Path.Combine(directory, "验证 " + Guid.NewGuid().ToString("N") + ".bin");
+            try
+            {
+                var serve = Task.Run(() =>
+                {
+                    using (var client = server.AcceptTcpClient())
+                    using (var stream = client.GetStream())
+                    {
+                        stream.ReadTimeout = 3000;
+                        var reader = new StreamReader(stream);
+                        Check(reader.ReadLine() == "GET /file?x=1&y=2 HTTP/1.1", "one exact GET");
+                        while (!String.IsNullOrEmpty(reader.ReadLine())) { }
+                        var data = Encoding.ASCII.GetBytes("HTTP/1.1 " + status + " Test\r\nContent-Length: 3\r\n" +
+                            "Connection: close\r\nLocation: /other\r\n\r\nabc");
+                        stream.Write(data, 0, data.Length);
+                    }
+                });
+                var r = new TransferRequest { Lab = true, Mode = TransferMode.Strict6, Target = uri,
+                    Pin6 = "::1", Service = "test", ExpectedBytes = 3, Output = output, Sha256 = correctHash ?
+                    "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" : new string('0', 64) };
+                var engine = new TransferEngine();
+                try { engine.Run(r, new CancellationToken(true)); throw new Exception("ignored cancel"); }
+                catch (OperationCanceledException) { }
+                using (var timeout = new CancellationTokenSource(5000))
+                {
+                    var result = engine.Run(r, timeout.Token);
+                    Check(serve.Wait(2000) && !server.Pending(), "redirect or duplicate");
+                    Check(result.Status == status && result.Used == Family.IPv6 &&
+                        result.Success == (status == 200 && correctHash) && result.Success == File.Exists(output), "pin, status and digest");
+                }
+            }
+            finally { server.Stop(); File.Delete(output); }
+        }
+    }
+}

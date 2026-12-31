@@ -158,7 +158,7 @@
                     <Image Width="42" Height="42" Source="{StaticResource AppMark}"/>
                     <StackPanel VerticalAlignment="Center" Margin="12,0,0,0">
                         <TextBlock Text="双栈" FontSize="17" FontWeight="SemiBold"/>
-                        <TextBlock Text="DualRoute  1.4.0" FontSize="12" Foreground="{StaticResource Muted}"/>
+                        <TextBlock Text="DualRoute  1.5.0" FontSize="12" Foreground="{StaticResource Muted}"/>
                     </StackPanel>
                 </StackPanel>
                 <StackPanel Grid.Row="3">
@@ -176,6 +176,14 @@
                                 <Path Style="{StaticResource Glyph}" Data="{StaticResource Pulse}"/>
                             </Border>
                             <TextBlock Text="流量监测" VerticalAlignment="Center"/>
+                        </DockPanel>
+                    </Button>
+                    <Button x:Name="Downloads" Style="{StaticResource SideItem}" AutomationProperties.Name="智能下载">
+                        <DockPanel>
+                            <Border Style="{StaticResource Tile}" Background="{StaticResource BlueTile}">
+                                <Path Style="{StaticResource Glyph}" Data="M 8,1 V 11 M 3,6 L 8,11 L 13,6 M 1,12 V 15 H 15 V 12"/>
+                            </Border>
+                            <TextBlock Text="智能下载" VerticalAlignment="Center"/>
                         </DockPanel>
                     </Button>
                     <Button x:Name="HelpButton" Style="{StaticResource SideItem}" AutomationProperties.Name="策略说明">
@@ -241,9 +249,11 @@
             <Grid.RowDefinitions><RowDefinition Height="58"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
             <DockPanel Margin="16,0,20,0">
                 <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" shell:WindowChrome.IsHitTestVisibleInChrome="True">
+                    <CheckBox x:Name="PublicProbes" Content="公网探测" VerticalAlignment="Center" Margin="0,0,10,0" FontSize="12"
+                              ToolTip="本次运行每 30 秒向两组公共 IPv4、IPv6 地址握手，可能产生流量费用。"/>
                     <TextBlock x:Name="ProbeTime" Style="{StaticResource Secondary}" FontSize="12" Margin="0,0,6,0"/>
                     <Button x:Name="ProbeButton" Style="{StaticResource QuietButton}" Padding="7" AutomationProperties.Name="重新探测"
-                            ToolTip="重新探测 (F5)，每 30 秒自动更新">
+                            ToolTip="启用公网探测后可用 F5 刷新">
                         <Path Data="M 14,6 A 6.5,6.5 0 1 0 14,11 M 14,1.5 V 6 H 9.5" Stroke="{StaticResource Muted}"
                               StrokeThickness="1.65" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" RenderTransformOrigin=".5,.5">
                             <Path.RenderTransform><RotateTransform x:Name="RefreshRotation"/></Path.RenderTransform>
@@ -408,6 +418,11 @@
                                    TextWrapping="Wrap" Style="{StaticResource Secondary}" FontSize="12" Margin="2,8,2,0"/>
                     </StackPanel>
                     <StackPanel x:Name="FileGroup" Visibility="Collapsed">
+                        <DockPanel Margin="2,18,0,9">
+                            <Button x:Name="UsageSettings" DockPanel.Dock="Right" Content="费率与预算" Padding="9,4"/>
+                            <TextBlock Text="校园网用量" Style="{StaticResource GroupTitle}" VerticalAlignment="Center"/>
+                        </DockPanel>
+                        <TextBlock Text="{Binding Usage}" TextWrapping="Wrap" LineHeight="20" Style="{StaticResource Secondary}" Margin="2,0"/>
                         <TextBlock Text="应用诊断" Style="{StaticResource GroupTitle}" Margin="2,18,0,9"/>
                         <Border Style="{StaticResource Surface}" Padding="14,10">
                             <StackPanel>

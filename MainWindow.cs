@@ -101,6 +101,15 @@ namespace DualRoute
         internal readonly AppObservation Observation = new AppObservation();
         internal bool CloseUnconfirmed { get; set; }
         public string Diagnosis { get; private set; }
+        public string Usage { get; private set; }
+
+        public void DescribeUsage(UsageLedger ledger, bool monitoring)
+        {
+            string next = ledger.Summary(Path, DateTime.Now, monitoring);
+            if (next == Usage) return;
+            Usage = next;
+            Notify("Usage");
+        }
 
         public void Describe(ProbeHistory probes)
         {
@@ -210,7 +219,7 @@ namespace DualRoute
                 Files.Any(file => System.IO.Path.GetFileName(file.Path).IndexOf(term, StringComparison.OrdinalIgnoreCase) >= 0);
         }
 
-        public void RecordTraffic(Dictionary<string, Traffic> values, double seconds, bool lost = false)
+        public Traffic RecordTraffic(Dictionary<string, Traffic> values, double seconds, bool lost = false)
         {
             var sum = new Traffic();
             foreach (var file in Files)
@@ -223,6 +232,7 @@ namespace DualRoute
             Record(sum, seconds);
             if (seconds == 0) Observation.Reset();
             else Observation.Observe(sum, DateTime.UtcNow, lost);
+            return sum;
         }
     }
 
@@ -230,6 +240,10 @@ namespace DualRoute
     {
         private const string DefaultNotice = "切换限制可能中断传输。撤销规则后，已中断的连接仍需应用重连。";
         private readonly ProfileStore store;
+        private readonly UsageLedger usage;
+        private readonly TransferEngine downloads = new TransferEngine();
+        private readonly HashSet<string> warned = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private bool probeConsent;
         private readonly bool elevated;
         private readonly DispatcherTimer probeTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(30) };
         private readonly DispatcherTimer tcpTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3) };
@@ -264,13 +278,13 @@ namespace DualRoute
         private int generation;
         private int networkRevision;
         private bool readingDns;
-        private bool reprobe;
 
         public Window Window { get; private set; }
 
         public MainWindow(ProfileStore store, bool elevated, bool startEnabled, bool monitorOnly = false)
         {
             this.store = store;
+            usage = new UsageLedger(Path.GetDirectoryName(store.Path));
             this.elevated = elevated;
             Window = Launcher.Load<Window>("MainWindow.xaml");
             toggle = Find<ToggleButton>("Toggle");
@@ -279,6 +293,7 @@ namespace DualRoute
             add = Find<Button>("AddProgram");
             undo = Find<Button>("UndoRemove");
             probeButton = Find<Button>("ProbeButton");
+            probeButton.IsEnabled = false;
             ruleList = Find<ItemsControl>("RuleList");
             search = Find<TextBox>("RuleSearch");
             visibleRules = CollectionViewSource.GetDefaultView(rows);
@@ -353,6 +368,22 @@ namespace DualRoute
 
             Find<Button>("Overview").Click += (sender, args) => Navigate("Overview");
             Find<Button>("TrafficPage").Click += (sender, args) => Navigate("TrafficPage");
+            Find<Button>("Downloads").Click += (sender, args) =>
+            {
+                if (elevated)
+                {
+                    SetNotice("智能下载仅在普通权限下运行。请先核对正在使用的规则，避免退出后失去限制。", true);
+                    return;
+                }
+                new DownloadWindow(Window, downloads).Window.ShowDialog();
+            };
+            Find<Button>("UsageSettings").Click += (sender, args) =>
+            {
+                var row = selectedApp;
+                if (row == null) return;
+                usage.Configure(Window, row.Path, row.Name);
+                row.DescribeUsage(usage, monitor != null);
+            };
             Find<Button>("Back").Click += (sender, args) => Travel(-1);
             Find<Button>("Forward").Click += (sender, args) => Travel(1);
             sideApps.SelectionChanged += (sender, args) =>
@@ -374,6 +405,30 @@ namespace DualRoute
             Find<Button>("FirstApp").Click += (sender, args) => AddProgram();
             Window.PreviewMouseWheel += ScrollPastPolicy;
             probeButton.Click += async (sender, args) => await Probe();
+            var consent = Find<CheckBox>("PublicProbes");
+            consent.Checked += async (sender, args) =>
+            {
+                int revision = networkRevision;
+                if (MessageBox.Show(Window, "本次运行期间每 30 秒直连两组公共 IPv4 和 IPv6 地址，可能计费。换网后会关闭。是否开启？",
+                    "开启公网探测", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes ||
+                    closed || consent.IsChecked != true || revision != networkRevision)
+                {
+                    consent.IsChecked = false;
+                    return;
+                }
+                probeConsent = true;
+                probeTimer.Start();
+                await Probe();
+            };
+            consent.Unchecked += (sender, args) =>
+            {
+                if (!probeConsent) return;
+                DisableProbes();
+                networkRevision++;
+                probes.Reset(probes.Context);
+                ClearProbe("已关闭");
+                Reconcile();
+            };
             Find<Button>("HelpButton").Click += (sender, args) => ShowHelp();
             ruleList.AddHandler(ComboBox.SelectionChangedEvent, new SelectionChangedEventHandler(PolicyChanged));
             ruleList.AddHandler(Button.ClickEvent, new RoutedEventHandler(RuleButtonClick));
@@ -392,9 +447,8 @@ namespace DualRoute
                 Reconcile();
                 if (startEnabled && toggle.IsEnabled) Toggle();
                 else if (monitorOnly && rows.Count > 0) ToggleMonitor();
-                probeTimer.Start();
                 tcpTimer.Start();
-                await Task.WhenAll(Probe(), RefreshTcp());
+                await RefreshTcp();
             };
             Window.Closed += (sender, args) =>
             {
@@ -405,6 +459,7 @@ namespace DualRoute
                 tcpTimer.Stop();
                 StopSession();
                 StopMonitor();
+                usage.Flush();
             };
         }
 
@@ -467,7 +522,11 @@ namespace DualRoute
         {
             string page = history[position];
             selectedApp = rows.FirstOrDefault(row => row.Path == page);
-            if (selectedApp != null) selectedApp.Describe(probes);
+            if (selectedApp != null)
+            {
+                selectedApp.Describe(probes);
+                selectedApp.DescribeUsage(usage, monitor != null);
+            }
             if (selectedApp != null && !visibleRules.Contains(selectedApp))
             {
                 selectedApp = null;
@@ -548,7 +607,16 @@ namespace DualRoute
                 var sample = monitor.Take();
                 double seconds = interval.Elapsed.TotalSeconds;
                 interval.Restart();
-                foreach (var row in rows) row.RecordTraffic(sample, seconds, monitor.Incomplete);
+                var now = DateTime.Now;
+                foreach (var row in rows)
+                {
+                    Traffic delta = row.RecordTraffic(sample, seconds, monitor.Incomplete);
+                    usage.Observe(row.Path, delta, monitor.Incomplete, now);
+                    if (row == selectedApp) row.DescribeUsage(usage, true);
+                    if (!usage.OverBudget(row.Path, now)) warned.Remove(row.Path);
+                    else if (warned.Add(row.Path))
+                        SetNotice("「" + row.Name + "」本月观测的 IPv4 用量已达到预算。仅提醒，不会中断连接。", true);
+                }
                 if (selectedApp != null) selectedApp.Describe(probes);
                 var label = Find<TextBlock>("Monitoring");
                 label.Text = monitor.Incomplete ? "部分数据丢失" : measuredFrom + " 起";
@@ -572,6 +640,7 @@ namespace DualRoute
             trafficTimer.Stop();
             if (monitor != null) monitor.Dispose();
             monitor = null;
+            if (selectedApp != null) selectedApp.DescribeUsage(usage, false);
             foreach (var row in rows) row.RecordTraffic(null, 0);
             SetSwitch(monitorSwitch, false);
             Find<Button>("ResetTraffic").Visibility = Visibility.Collapsed;
@@ -729,6 +798,10 @@ namespace DualRoute
                 hint = rows.Count == 0 ? "选择一个应用，为它指定联网方式。" :
                     rows.All(row => row.Selected == Mode.Windows || row.Selected == Mode.Automatic) ? "自动建议和跟随 Windows 均不阻断连接。点应用查看诊断。" : "请检查程序文件是否可用。";
             }
+            if (rows.Any(row => row.Selected == Mode.Only6))
+                hint += " 仅 IPv6 依赖动态规则，退出、更新失败或文件变化可能失去限制。";
+            if (!probeConsent && rows.Any(row => row.Selected == Mode.Prefer4 || row.Selected == Mode.Prefer6))
+                hint += " 优先策略需开启公网探测。";
             Find<TextBlock>("StateLabel").Text = label;
             Find<TextBlock>("StateHint").Text = hint;
             SetSwitch(toggle, active);
@@ -785,13 +858,19 @@ namespace DualRoute
 
         private void NetworkChanged(object sender, EventArgs args)
         {
-            Window.Dispatcher.BeginInvoke(new Action(async () =>
+            Window.Dispatcher.BeginInvoke(new Action(() =>
             {
                 if (closed) return;
                 Invalidate("网络已变化");
-                if (measuring) reprobe = true;
-                else await Probe();
             }));
+        }
+
+        private void DisableProbes()
+        {
+            probeConsent = false;
+            probeTimer.Stop();
+            probeButton.IsEnabled = false;
+            Find<CheckBox>("PublicProbes").IsChecked = false;
         }
 
         private void ClearProbe(string label)
@@ -803,6 +882,8 @@ namespace DualRoute
 
         private void Invalidate(string label, ObservationContext next = null)
         {
+            downloads.Invalidate();
+            DisableProbes();
             networkRevision++;
             probes.Reset(next);
             ClearProbe(label);
@@ -811,7 +892,7 @@ namespace DualRoute
 
         private async Task Probe()
         {
-            if (closed || measuring) return;
+            if (closed || measuring || !probeConsent) return;
             measuring = true;
             probeButton.IsEnabled = false;
             Find<TextBlock>("ProbeTime").Text = "正在探测…";
@@ -825,7 +906,7 @@ namespace DualRoute
                 var before = await Task.Run(() => ObservationContext.Read());
                 if (closed || revision != networkRevision) return;
                 if (probes.Context == null) probes.Reset(before);
-                else if (!before.Matches(probes.Context)) Invalidate("网络环境已变化", before);
+                else if (!before.Matches(probes.Context)) { Invalidate("网络环境已变化", before); return; }
                 revision = networkRevision;
                 var snapshot = await NetworkProbe.Measure();
                 var after = await Task.Run(() => ObservationContext.Read());
@@ -855,18 +936,8 @@ namespace DualRoute
             {
                 rotation.BeginAnimation(RotateTransform.AngleProperty, null);
                 measuring = false;
-                if (!closed) probeButton.IsEnabled = true;
-                if (reprobe && !closed)
-                {
-                    reprobe = false;
-                    QueueProbe();
-                }
+                if (!closed) probeButton.IsEnabled = probeConsent;
             }
-        }
-
-        private void QueueProbe()
-        {
-            Window.Dispatcher.BeginInvoke(new Action(async () => await Probe()));
         }
 
         private void ShowProbe(string protocol, int?[] samples)
@@ -878,7 +949,7 @@ namespace DualRoute
             {
                 Protocol = "IPv" + protocol,
                 Latency = times.Length == 0 ? "—" : Math.Round(times.Average()) + " ms",
-                Reach = pending ? "等待探测" : samples.Length == 0 ? "探测失败" : times.Length + " / " + samples.Length + " 连通",
+                Reach = pending ? (probeConsent ? "等待探测" : "未开启探测") : samples.Length == 0 ? "探测失败" : times.Length + " / " + samples.Length + " 连通",
                 Status = pending ? Brushes.LightGray : times.Length == 0 ? Brushes.OrangeRed :
                     times.Length == samples.Length ? Brushes.MediumSeaGreen : Brushes.Orange,
                 Ali = SampleTime(samples, 0),
@@ -902,10 +973,10 @@ namespace DualRoute
             {
                 var environment = await Task.Run(() => ObservationContext.Read());
                 if (closed || epoch != generation) return;
-                if (probes.Context != null && !environment.Matches(probes.Context))
+                if (probes.Context == null) probes.Reset(environment);
+                else if (!environment.Matches(probes.Context))
                 {
                     Invalidate("网络或代理已变化", environment);
-                    if (!measuring) await Probe();
                     return;
                 }
                 var files = await Task.Run(() => paths.ToDictionary(path => path, ProgramStamp.Read, StringComparer.OrdinalIgnoreCase));
