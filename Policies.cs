@@ -184,11 +184,11 @@ namespace DualRoute
 
             if (mode == Mode.Prefer4) return Family.IPv4;
             if (mode == Mode.Prefer6) return Family.IPv6;
-            if (reachable4 != reachable6) return reachable4 > reachable6 ? Family.IPv4 : Family.IPv6;
-
             var differences = snapshot.Samples4.Zip(snapshot.Samples6, (v4, v6) => v4 - v6)
                 .Where(ms => ms.HasValue).Select(ms => (double)ms.Value).ToArray();
-            double difference = differences.Length == 0 ? 0 : differences.Average();
+            if (differences.Length == 0) return Family.Any;
+            if (reachable4 != reachable6) return reachable4 > reachable6 ? Family.IPv4 : Family.IPv6;
+            double difference = differences.Average();
             if (Math.Abs(difference) >= 15) return difference > 0 ? Family.IPv6 : Family.IPv4;
             return previous == Family.Any ? Family.IPv6 : previous;
         }

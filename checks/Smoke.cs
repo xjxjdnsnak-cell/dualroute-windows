@@ -59,6 +59,15 @@ namespace DualRoute
             var six = new ProbeSnapshot(new int?[] { null, null }, new int?[] { 30, null });
             var four = new ProbeSnapshot(new int?[] { 30, null }, new int?[] { null, null });
             var down = new ProbeSnapshot(new int?[] { null, null }, new int?[] { null, null });
+            var crossed = new ProbeSnapshot(new int?[] { 19, null }, new int?[] { null, 155 });
+            var previousFamilies = new[] { Family.Any, Family.IPv4, Family.IPv6 };
+            var choices = previousFamilies.Select(previous => Policy.Select(Mode.Automatic, crossed, previous)).ToArray();
+            Report(log, "Crossed [19,-] / [-,155], previous Any/IPv4/IPv6 => " + String.Join("/", choices));
+            Check(choices.All(family => family == Family.Any), "disjoint successes must release all previous restrictions");
+            Check(Policy.Select(Mode.Automatic, four, Family.IPv6) == Family.IPv4 &&
+                Policy.Select(Mode.Automatic, six, Family.IPv4) == Family.IPv6, "single-family public reachability");
+            Check(Policy.Select(Mode.Only4, crossed, Family.Any) == Family.IPv4 &&
+                Policy.Select(Mode.Only6, crossed, Family.Any) == Family.IPv6, "manual restrictions survive disjoint successes");
             Check(Policy.Select(Mode.Automatic, dual, Family.IPv6) == Family.IPv4, "automatic compares paired latency");
             Check(Policy.Select(Mode.Automatic, partial, Family.IPv6) == Family.IPv4, "automatic values probe coverage");
             Check(Policy.Select(Mode.Automatic, near, Family.IPv4) == Family.IPv4, "automatic has hysteresis");
@@ -72,7 +81,7 @@ namespace DualRoute
             Check(Policy.Select(Mode.Only4, six, Family.Any) == Family.IPv4, "forced IPv4");
             Check(Policy.Select(Mode.Only6, four, Family.Any) == Family.IPv6, "forced IPv6");
             Check(Policy.Select(Mode.Windows, dual, Family.IPv4) == Family.Any, "follow Windows");
-            Report(log, "PASS 13 policy assertions");
+            Report(log, "PASS policy selection including disjoint targets");
 
             var exclusions = WfpSession.AppConditions(IntPtr.Zero, false)
                 .Single(condition => condition.Match == Native.Match.FlagsNoneSet).Value.Data.ToInt64();
