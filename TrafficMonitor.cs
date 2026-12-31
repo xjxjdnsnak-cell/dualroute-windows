@@ -10,6 +10,7 @@ namespace DualRoute
     internal struct Traffic
     {
         public long Received4, Sent4, Received6, Sent6;
+        public long Udp4, Udp6;
         public long Total4 { get { return Received4 + Sent4; } }
         public long Total6 { get { return Received6 + Sent6; } }
 
@@ -19,6 +20,24 @@ namespace DualRoute
             Sent4 += value.Sent4;
             Received6 += value.Received6;
             Sent6 += value.Sent6;
+            Udp4 += value.Udp4;
+            Udp6 += value.Udp6;
+        }
+
+        internal void Count(int id, bool ipv6, long size)
+        {
+            bool receive = (id & 1) != 0;
+            bool udp = id >= 42;
+            if (ipv6)
+            {
+                if (receive) Received6 += size; else Sent6 += size;
+                if (udp) Udp6 += size;
+            }
+            else
+            {
+                if (receive) Received4 += size; else Sent4 += size;
+                if (udp) Udp4 += size;
+            }
         }
 
         public static string Bytes(double value)
@@ -145,9 +164,7 @@ namespace DualRoute
 
                 Traffic value;
                 sample.TryGetValue(path, out value);
-                bool receive = (id & 1) != 0;
-                if (ipv6) { if (receive) value.Received6 += size; else value.Sent6 += size; }
-                else { if (receive) value.Received4 += size; else value.Sent4 += size; }
+                value.Count(id, ipv6, size);
                 sample[path] = value;
             }
         }

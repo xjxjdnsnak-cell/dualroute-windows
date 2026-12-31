@@ -19,6 +19,8 @@ namespace DualRoute
         {
             public int V4;
             public int V6;
+            public int Pending4, Pending6;
+            public int Peers;
         }
 
         public static Dictionary<string, TcpCounts> ReadConnections(IEnumerable<string> paths)
@@ -37,6 +39,9 @@ namespace DualRoute
                 {
                     total.V4 += entry.Value.V4;
                     total.V6 += entry.Value.V6;
+                    total.Pending4 += entry.Value.Pending4;
+                    total.Pending6 += entry.Value.Pending6;
+                    total.Peers ^= entry.Value.Peers;
                 }
             }
             return counts;
@@ -92,6 +97,7 @@ namespace DualRoute
             const int insufficientBuffer = 122;
             const int connectionsWithOwner = 4;
             const int established = 5;
+            const int synSent = 3;
             int family = ipv6 ? 23 : 2;
             int size = 0;
             int result = GetExtendedTcpTable(IntPtr.Zero, ref size, false, family, connectionsWithOwner, 0);
@@ -111,7 +117,8 @@ namespace DualRoute
                     for (int i = 0; i < length; i++)
                     {
                         var row = IntPtr.Add(table, 4 + rowSize * i);
-                        if (Marshal.ReadInt32(row, ipv6 ? 48 : 0) != established) continue;
+                        int state = Marshal.ReadInt32(row, ipv6 ? 48 : 0);
+                        if (state != established && (state != synSent || visit != null)) continue;
                         var bytes = new byte[ipv6 ? 16 : 4];
                         Marshal.Copy(IntPtr.Add(row, ipv6 ? 24 : 12), bytes, 0, bytes.Length);
                         var remote = new IPAddress(bytes);
@@ -119,16 +126,23 @@ namespace DualRoute
                         if (IPAddress.IsLoopback(remote)) continue;
 
                         int process = Marshal.ReadInt32(row, ipv6 ? 52 : 20);
+                        int port = (ushort)IPAddress.NetworkToHostOrder(Marshal.ReadInt16(row, ipv6 ? 44 : 16));
                         if (visit != null)
                         {
-                            int port = (ushort)IPAddress.NetworkToHostOrder(Marshal.ReadInt16(row, ipv6 ? 44 : 16));
                             visit(process, remote, port);
                             continue;
                         }
                         TcpCounts count;
                         if (!counts.TryGetValue(process, out count)) counts.Add(process, count = new TcpCounts());
-                        if (remote.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6) count.V6++;
-                        else count.V4++;
+                        bool six = remote.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6;
+                        if (state == synSent)
+                        {
+                            if (six) count.Pending6++; else count.Pending4++;
+                            continue;
+                        }
+                        if (six) count.V6++; else count.V4++;
+                        // Only a short-lived change signal for invalidating DNS hints.
+                        count.Peers = unchecked(count.Peers + (remote.GetHashCode() * 397 ^ port ^ process));
                     }
                     return;
                 }

@@ -267,7 +267,7 @@ namespace DualRoute
             return path.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? new AppWindow(path, title.ToString().Trim()) : null;
         }
 
-        private static DiscoveredProcess[] ReadProcesses(string excludePath)
+        internal static DiscoveredProcess[] ReadProcesses(string excludePath)
         {
             var processes = new List<DiscoveredProcess>();
             uint session;

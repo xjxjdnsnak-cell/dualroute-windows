@@ -30,9 +30,9 @@ namespace DualRoute
 
         public static readonly PolicyChoice[] All =
         {
-            new PolicyChoice(Mode.Automatic, "自动择优", "先比较探测点连通数，再比较同一探测点的握手耗时。探测均失败时跟随 Windows。"),
-            new PolicyChoice(Mode.Prefer4, "IPv4 优先", "探测能连通就用 IPv4。IPv4 探测失败且 IPv6 可达时切换到 IPv6。"),
-            new PolicyChoice(Mode.Prefer6, "IPv6 优先", "探测能连通就用 IPv6。IPv6 探测失败且 IPv4 可达时切换到 IPv4。"),
+            new PolicyChoice(Mode.Automatic, "自动建议", "结合公共探针和应用观测给出建议。保留 Windows 与应用的双栈回退，不自动阻断。"),
+            new PolicyChoice(Mode.Prefer4, "IPv4 优先", "连续探测确认后限制为 IPv4，只有 IPv6 可达时限制为 IPv6。可能中断连接。"),
+            new PolicyChoice(Mode.Prefer6, "IPv6 优先", "连续探测确认后限制为 IPv6，只有 IPv4 可达时限制为 IPv4。可能中断连接。"),
             new PolicyChoice(Mode.Only4, "仅 IPv4", "始终阻止该程序的 IPv6 出站连接，保留本机回环。"),
             new PolicyChoice(Mode.Only6, "仅 IPv6", "始终阻止该程序的 IPv4 出站连接，保留本机回环。"),
             new PolicyChoice(Mode.Windows, "跟随 Windows", "由应用和 Windows 按平时的方式选择地址。"),
@@ -150,17 +150,25 @@ namespace DualRoute
 
     internal sealed class ProbeSnapshot
     {
-        public DateTime Time { get; private set; }
+        public DateTime Utc { get; private set; }
+        public DateTime Time { get { return Utc.ToLocalTime(); } }
         public int?[] Samples4 { get; private set; }
         public int?[] Samples6 { get; private set; }
         public int Reachable4 { get { return Samples4.Count(ms => ms.HasValue); } }
         public int Reachable6 { get { return Samples6.Count(ms => ms.HasValue); } }
 
-        public ProbeSnapshot(int?[] samples4, int?[] samples6)
+        public ProbeSnapshot(int?[] samples4, int?[] samples6) : this(samples4, samples6, DateTime.UtcNow) { }
+
+        internal ProbeSnapshot(int?[] samples4, int?[] samples6, DateTime utc)
         {
-            Time = DateTime.Now;
-            Samples4 = samples4;
-            Samples6 = samples6;
+            Utc = utc;
+            Samples4 = samples4.ToArray();
+            Samples6 = samples6.ToArray();
+        }
+
+        public double? PairedDifference
+        {
+            get { return Samples4.Zip(Samples6, (v4, v6) => (double?)v4 - v6).Average(); }
         }
     }
 
@@ -184,11 +192,10 @@ namespace DualRoute
 
             if (mode == Mode.Prefer4) return Family.IPv4;
             if (mode == Mode.Prefer6) return Family.IPv6;
-            var differences = snapshot.Samples4.Zip(snapshot.Samples6, (v4, v6) => v4 - v6)
-                .Where(ms => ms.HasValue).Select(ms => (double)ms.Value).ToArray();
-            if (differences.Length == 0) return Family.Any;
+            double? paired = snapshot.PairedDifference;
+            if (!paired.HasValue) return Family.Any;
             if (reachable4 != reachable6) return reachable4 > reachable6 ? Family.IPv4 : Family.IPv6;
-            double difference = differences.Average();
+            double difference = paired.Value;
             if (Math.Abs(difference) >= 15) return difference > 0 ? Family.IPv6 : Family.IPv4;
             return previous == Family.Any ? Family.IPv6 : previous;
         }
@@ -199,10 +206,12 @@ namespace DualRoute
         private static readonly IPAddress[] Targets4 = { IPAddress.Parse("223.5.5.5"), IPAddress.Parse("1.1.1.1") };
         private static readonly IPAddress[] Targets6 = { IPAddress.Parse("2400:3200::1"), IPAddress.Parse("2606:4700:4700::1111") };
 
-        public static async Task<ProbeSnapshot> Measure()
+        public static Task<ProbeSnapshot> Measure() { return Measure(Connect); }
+
+        internal static async Task<ProbeSnapshot> Measure(Func<IPAddress, int, int, Task<int?>> connect)
         {
-            var ipv4 = Task.WhenAll(Targets4.Select(ip => Connect(ip, 443, 2300)));
-            var ipv6 = Task.WhenAll(Targets6.Select(ip => Connect(ip, 443, 2300)));
+            var ipv4 = Task.WhenAll(Targets4.Select(ip => connect(ip, 443, 2300)));
+            var ipv6 = Task.WhenAll(Targets6.Select(ip => connect(ip, 443, 2300)));
             await Task.WhenAll(ipv4, ipv6).ConfigureAwait(false);
             return new ProbeSnapshot(ipv4.Result, ipv6.Result);
         }

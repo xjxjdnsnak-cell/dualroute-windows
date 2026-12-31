@@ -158,7 +158,7 @@
                     <Image Width="42" Height="42" Source="{StaticResource AppMark}"/>
                     <StackPanel VerticalAlignment="Center" Margin="12,0,0,0">
                         <TextBlock Text="双栈" FontSize="17" FontWeight="SemiBold"/>
-                        <TextBlock Text="DualRoute  1.3.1" FontSize="12" Foreground="{StaticResource Muted}"/>
+                        <TextBlock Text="DualRoute  1.4.0" FontSize="12" Foreground="{StaticResource Muted}"/>
                     </StackPanel>
                 </StackPanel>
                 <StackPanel Grid.Row="3">
@@ -408,6 +408,17 @@
                                    TextWrapping="Wrap" Style="{StaticResource Secondary}" FontSize="12" Margin="2,8,2,0"/>
                     </StackPanel>
                     <StackPanel x:Name="FileGroup" Visibility="Collapsed">
+                        <TextBlock Text="应用诊断" Style="{StaticResource GroupTitle}" Margin="2,18,0,9"/>
+                        <Border Style="{StaticResource Surface}" Padding="14,10">
+                            <StackPanel>
+                                <TextBlock x:Name="Diagnosis" Text="{Binding Diagnosis}" TextWrapping="Wrap" LineHeight="21" FontSize="13"/>
+                                <WrapPanel Margin="0,9,0,0">
+                                    <TextBlock Text="标记刚才的任务（仅本机保留 30 秒）" Style="{StaticResource Secondary}" VerticalAlignment="Center"/>
+                                    <Button x:Name="TaskCompleted" Content="已完成" Margin="6,0,0,0" Padding="10,4"/>
+                                    <Button x:Name="TaskFailed" Content="失败" Margin="6,0,0,0" Padding="10,4"/>
+                                </WrapPanel>
+                            </StackPanel>
+                        </Border>
                         <TextBlock Text="程序文件" Style="{StaticResource GroupTitle}" Margin="2,18,0,9"/>
                         <Border Style="{StaticResource Surface}" Padding="14,0">
                             <ItemsControl ItemsSource="{Binding Files}" AlternationCount="2147483647">
@@ -420,7 +431,7 @@
                                                     <TextBlock Text="{Binding Label}" TextTrimming="CharacterEllipsis" ToolTip="{Binding Label}" FontWeight="SemiBold" FontSize="13"/>
                                                 </DockPanel>
                                                 <TextBlock Text="{Binding Path}" TextTrimming="CharacterEllipsis" ToolTip="{Binding Path}" Style="{StaticResource Secondary}" FontSize="12" Margin="0,3,0,0"/>
-                                                <TextBlock Text="找不到文件，请重新添加应用。" Visibility="{Binding Missing}" Foreground="{StaticResource Warn}" FontSize="13"/>
+                                                <TextBlock Text="文件缺失或已变化，请核对后重新启用。" Visibility="{Binding Missing}" Foreground="{StaticResource Warn}" FontSize="13"/>
                                             </StackPanel>
                                         </Border>
                                     </DataTemplate>
@@ -434,7 +445,7 @@
                 <Button x:Name="UndoRemove" DockPanel.Dock="Right" Content="撤销移除" Style="{StaticResource QuietButton}" Visibility="Collapsed" Margin="8,0,0,0"/>
                 <Path DockPanel.Dock="Left" Data="M 1,8 A 7,7 0 1 1 15,8 A 7,7 0 1 1 1,8 M 8,7 V 12 M 8,4 V 5"
                       Stroke="{StaticResource Quiet}" StrokeThickness="1.35" Margin="0,0,8,0" VerticalAlignment="Center"/>
-                <TextBlock x:Name="Notice" Text="切换协议可能中断传输。暂停或退出后，应用恢复自行选择协议。"
+                <TextBlock x:Name="Notice" Text="切换限制可能中断传输。撤销规则后，已中断的连接仍需应用重连。"
                            Style="{StaticResource Secondary}" FontSize="12" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"/>
             </DockPanel>
         </Grid>
