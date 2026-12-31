@@ -459,6 +459,7 @@ namespace DualRoute
                 tcpTimer.Stop();
                 StopSession();
                 StopMonitor();
+                downloads.Dispose();
                 usage.Flush();
             };
         }

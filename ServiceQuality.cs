@@ -18,6 +18,7 @@ namespace DualRoute
         public bool AllowPaid4, Explore, Lab = false;
         public bool DirectConfirmed = false, DnsConfirmed = false;
         public int AuthorizedRevision;
+        public bool Compatibility = false;
     }
 
     internal sealed class TransferResult
@@ -28,7 +29,7 @@ namespace DualRoute
         public double ConnectMs = -1, TlsMs = -1, FirstByteMs = -1, ElapsedMs, CpuMs, LongestPauseMs;
         public string Reason;
         internal int ExitCode, Status;
-        internal bool BeforeRequest;
+        internal bool BeforeRequest, Reused, Explored;
         public decimal Estimate(TransferRequest request)
         {
             return Bytes / 1000000000m * (Used == Family.IPv4 ? request.UnitPrice4 : request.UnitPrice6);
@@ -50,6 +51,7 @@ namespace DualRoute
         private readonly List<Sample> four = new List<Sample>(), six = new List<Sample>();
         private Family incumbent;
         private int paidRun, selectedRun;
+        internal bool Exploring { get; private set; }
         private const int Minimum = 3;
 
         private void Trim(DateTime now)
@@ -100,6 +102,7 @@ namespace DualRoute
 
         internal Family Choose(TransferRequest request, long reserved, DateTime now, out string why)
         {
+            Exploring = false;
             Trim(now);
             if (request.Mode == TransferMode.Strict6)
             {
@@ -137,6 +140,7 @@ namespace DualRoute
             {
                 if (request.Explore && four.Count + six.Count > 0)
                 {
+                    Exploring = true;
                     why = stats + "本次按授权补充样本。";
                     return four.Count < six.Count ? Family.IPv4 : Family.IPv6;
                 }
@@ -165,6 +169,7 @@ namespace DualRoute
             incumbent = next;
             if (request.Explore && selectedRun >= 12 && next != Family.Any)
             {
+                Exploring = true;
                 why = stats + "按授权用本次任务复核备选路径。";
                 return next == Family.IPv4 ? Family.IPv6 : Family.IPv4;
             }

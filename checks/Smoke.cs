@@ -28,6 +28,8 @@ namespace DualRoute
         {
             if (args.Length == 4 && args[0] == "--wire") return Wire(args[1], args[2], args[3]);
             if (args.Length == 1 && args[0] == "--fixture-window") return FixtureWindow();
+            if (args.Length == 4 && args[0] == "--pool-child")
+                return PoolSafety.Child(UInt16.Parse(args[1]), Guid.ParseExact(args[2], "N"), Guid.ParseExact(args[3], "N"));
             Console.OutputEncoding = System.Text.Encoding.UTF8;
             Directory.CreateDirectory(Output);
             string suite = args.FirstOrDefault() ?? "--basic";
@@ -40,6 +42,9 @@ namespace DualRoute
                     if (suite == "--gui") return Gui(stream, args.Contains("--no-input"));
                     if (suite == "--lab") { PolicyScenarios.Run(stream); LoopbackLab.Run(stream); return 0; }
                     if (suite == "--quality-lab") { QualityLab.Run(stream); return 0; }
+                    if (suite == "--simulation") { AdaptiveSimulation.Run(stream, args.Contains("--holdout")); return 0; }
+                    if (suite == "--pool-safety") { PoolSafety.Run(stream); return 0; }
+                    if (suite == "--adaptive-lab") { AdaptiveLab.Run(stream, args); return 0; }
                     if (suite == "--traffic") { CheckTraffic(stream); return 0; }
                     if (suite == "--wfp") LiveWfp(stream);
                     else if (suite == "--basic" || suite == "--live-basic") Basic(stream, suite == "--live-basic");

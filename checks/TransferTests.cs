@@ -102,7 +102,26 @@ namespace DualRoute
             VerifyGet(dir, 200, true);
             VerifyGet(dir, 200, false);
             VerifyGet(dir, 302, true);
+            CheckLocalFailure(dir);
             CheckJobClose();
+        }
+
+        private static void CheckLocalFailure(string directory)
+        {
+            var request = new TransferRequest { ExpectedBytes = 3 };
+            var body = System.Text.Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc");
+            string path = Path.Combine(directory, Guid.NewGuid().ToString("N") + ".part");
+            var result = new TransferResult();
+            using (var response = new MemoryStream(body))
+            {
+                try { new FileResponse(response, result, Stopwatch.StartNew()).Read(request, path, CancellationToken.None); }
+                catch (InvalidOperationException ex)
+                {
+                    Check(ex.InnerException is IOException && !result.Success, "storage failure misclassified");
+                    return;
+                }
+            }
+            throw new InvalidOperationException("missing file accepted");
         }
 
         private static void CheckJobClose()

@@ -250,7 +250,7 @@ namespace DualRoute
         private sealed class Client
         {
             public readonly string Name;
-            private readonly TransferEngine engine = new TransferEngine();
+            private readonly TransferEngine engine = new TransferEngine(TransferVariant.Legacy, false);
             private readonly ProbeHistory legacy = new ProbeHistory();
 
             public Client(string name)
