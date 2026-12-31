@@ -8,9 +8,11 @@ using System.Linq;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Data;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 
@@ -216,7 +218,12 @@ namespace DualRoute
         private TrafficMonitor monitor;
         private string measuredFrom;
         private readonly ObservableCollection<RuleRow> rows = new ObservableCollection<RuleRow>();
-        private readonly Button toggle;
+        private readonly ToggleButton toggle, monitorSwitch;
+        private bool syncingSwitch;
+        private readonly ListBox sideApps;
+        private readonly List<string> history = new List<string> { "Overview" };
+        private int position;
+        private RuleRow selectedApp;
         private readonly Button add;
         private readonly Button probeButton;
         private readonly Button undo;
@@ -225,7 +232,7 @@ namespace DualRoute
         private readonly ItemsControl ruleList;
         private readonly TextBox search;
         private readonly ICollectionView visibleRules;
-        private readonly Brush mint, lilac, warn, muted, quiet, greenBadge, purpleBadge, neutralBadge, pausedBadge;
+        private readonly Brush mint, lilac, warn, muted, quiet, greenBadge, purpleBadge, neutralBadge, warningBadge;
         private bool readable = true;
         private bool closed;
         private bool measuring;
@@ -240,8 +247,9 @@ namespace DualRoute
             this.store = store;
             this.elevated = elevated;
             Window = Launcher.Load<Window>("MainWindow.xaml");
-            Launcher.DarkTitlebar(Window);
-            toggle = Find<Button>("Toggle");
+            toggle = Find<ToggleButton>("Toggle");
+            monitorSwitch = Find<ToggleButton>("Monitor");
+            sideApps = Find<ListBox>("SideApps");
             add = Find<Button>("AddProgram");
             undo = Find<Button>("UndoRemove");
             probeButton = Find<Button>("ProbeButton");
@@ -250,8 +258,10 @@ namespace DualRoute
             visibleRules = CollectionViewSource.GetDefaultView(rows);
             visibleRules.Filter = item => ((RuleRow)item).Matches(search.Text.Trim());
             ruleList.ItemsSource = visibleRules;
+            sideApps.ItemsSource = visibleRules;
             search.TextChanged += (sender, args) =>
             {
+                if (selectedApp != null) Navigate("Overview");
                 visibleRules.Refresh();
                 Find<ScrollViewer>("RuleScroll").ScrollToTop();
                 UpdateRuleList();
@@ -259,7 +269,12 @@ namespace DualRoute
             Find<Button>("ClearSearch").Click += (sender, args) => { search.Clear(); search.Focus(); };
             Window.PreviewKeyDown += (sender, args) =>
             {
-                if (args.Key == Key.F && Keyboard.Modifiers == ModifierKeys.Control)
+                if (args.Key == Key.System && (args.SystemKey == Key.Left || args.SystemKey == Key.Right))
+                {
+                    Travel(args.SystemKey == Key.Left ? -1 : 1);
+                    args.Handled = true;
+                }
+                else if (args.Key == Key.F && Keyboard.Modifiers == ModifierKeys.Control)
                 {
                     search.Focus();
                     search.SelectAll();
@@ -291,10 +306,10 @@ namespace DualRoute
             warn = (Brush)Window.FindResource("Warn");
             muted = (Brush)Window.FindResource("Muted");
             quiet = (Brush)Window.FindResource("Quiet");
-            greenBadge = BrushFrom("#203A37");
-            purpleBadge = BrushFrom("#302D48");
-            neutralBadge = BrushFrom("#263545");
-            pausedBadge = BrushFrom("#393026");
+            greenBadge = (Brush)Window.FindResource("MintWash");
+            purpleBadge = (Brush)Window.FindResource("LilacWash");
+            neutralBadge = (Brush)Window.FindResource("Control");
+            warningBadge = (Brush)Window.FindResource("WarnWash");
             ShowProbe("4", null);
             ShowProbe("6", null);
 
@@ -310,10 +325,21 @@ namespace DualRoute
                 SetNotice("无法读取已保存的规则。" + ex.Message + "  文件位于 " + store.Path, true);
             }
 
-            toggle.Click += (sender, args) => Toggle();
+            Find<Button>("Overview").Click += (sender, args) => Navigate("Overview");
+            Find<Button>("TrafficPage").Click += (sender, args) => Navigate("TrafficPage");
+            Find<Button>("Back").Click += (sender, args) => Travel(-1);
+            Find<Button>("Forward").Click += (sender, args) => Travel(1);
+            sideApps.SelectionChanged += (sender, args) =>
+            {
+                var app = sideApps.SelectedItem as RuleRow;
+                if (app != null && app != selectedApp) Navigate(app.Path);
+            };
+            ShowPage();
+            BindSwitch(toggle, () => session != null, Toggle);
             add.Click += (sender, args) => AddProgram();
+            Find<Button>("AddHere").Click += (sender, args) => AddProgram();
             undo.Click += (sender, args) => UndoRemove();
-            Find<Button>("Monitor").Click += (sender, args) => ToggleMonitor();
+            BindSwitch(monitorSwitch, () => monitor != null, ToggleMonitor);
             Find<Button>("ResetTraffic").Click += (sender, args) => ResetTraffic();
             trafficTimer.Tick += (sender, args) => ReadTraffic();
             Find<Button>("ResetSearch").Click += (sender, args) => { search.Clear(); search.Focus(); };
@@ -347,11 +373,80 @@ namespace DualRoute
 
         private T Find<T>(string name) where T : class { return (T)Window.FindName(name); }
 
-        private static Brush BrushFrom(string hex)
+        // A request for elevation can be cancelled. Only animate a confirmed state change.
+        private void BindSwitch(ToggleButton control, Func<bool> current, Action request)
         {
-            var brush = new SolidColorBrush((Color)ColorConverter.ConvertFromString(hex));
-            brush.Freeze();
-            return brush;
+            RoutedEventHandler change = (sender, args) =>
+            {
+                if (syncingSwitch) return;
+                SetSwitch(control, current(), false);
+                request();
+            };
+            control.Checked += change;
+            control.Unchecked += change;
+        }
+
+        private void SetSwitch(ToggleButton control, bool enabled, bool animate = true)
+        {
+            if (control.IsChecked == enabled) return;
+            syncingSwitch = true;
+            try { control.IsChecked = enabled; }
+            finally { syncingSwitch = false; }
+            if (!animate || !control.IsVisible || !SystemParameters.ClientAreaAnimation) return;
+            var knob = control.Template.FindName("Knob", control) as FrameworkElement;
+            if (knob == null) return;
+            var offset = new TranslateTransform();
+            knob.RenderTransform = offset;
+            offset.BeginAnimation(TranslateTransform.XProperty, new DoubleAnimation(enabled ? -16 : 16, 0, TimeSpan.FromMilliseconds(160))
+                { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } });
+        }
+
+        // Entries are the two built-in pages or a normalized executable path.
+        private void Navigate(string destination)
+        {
+            if (history[position] == destination) return;
+            history.RemoveRange(position + 1, history.Count - position - 1);
+            history.Add(destination);
+            position++;
+            ShowPage();
+        }
+
+        private void Travel(int delta)
+        {
+            int next = position + delta;
+            if (next < 0 || next >= history.Count) return;
+            position = next;
+            ShowPage();
+        }
+
+        private void ShowPage()
+        {
+            string page = history[position];
+            selectedApp = rows.FirstOrDefault(row => row.Path == page);
+            if (selectedApp != null && !visibleRules.Contains(selectedApp))
+            {
+                selectedApp = null;
+                search.Clear();
+                selectedApp = rows.First(row => row.Path == page);
+            }
+            sideApps.SelectedItem = selectedApp;
+            if (selectedApp != null) sideApps.ScrollIntoView(selectedApp);
+            bool overview = page == "Overview";
+            bool traffic = page == "TrafficPage";
+            Find<Button>("Overview").Tag = overview ? "Selected" : null;
+            Find<Button>("TrafficPage").Tag = traffic ? "Selected" : null;
+            Find<Button>("Back").IsEnabled = position > 0;
+            Find<Button>("Forward").IsEnabled = position + 1 < history.Count;
+            Find<TextBlock>("PageTitle").Text = selectedApp != null ? selectedApp.Name : traffic ? "流量监测" : "网络概览";
+            Find<TextBlock>("SectionLabel").Text = selectedApp != null ? "联网策略" : traffic ? "应用流量" : "应用规则";
+            Find<FrameworkElement>("Connections").Visibility = overview ? Visibility.Visible : Visibility.Collapsed;
+            Find<FrameworkElement>("FileGroup").DataContext = selectedApp;
+            Find<FrameworkElement>("FileGroup").Visibility = selectedApp == null ? Visibility.Collapsed : Visibility.Visible;
+            Find<FrameworkElement>("RateHeading").Visibility = traffic ? Visibility.Collapsed : Visibility.Visible;
+            ruleList.ItemsSource = selectedApp == null ? (System.Collections.IEnumerable)visibleRules : new[] { selectedApp };
+            Find<ItemsControl>("Rates").ItemsSource = overview ? null : ruleList.ItemsSource;
+            UpdateRuleList();
+            Find<ScrollViewer>("RuleScroll").ScrollToTop();
         }
 
         private void Elevate(string argument)
@@ -381,7 +476,7 @@ namespace DualRoute
             try
             {
                 monitor = new TrafficMonitor(TrackedPaths());
-                Find<Button>("Monitor").Content = "停止监测";
+                SetSwitch(monitorSwitch, true);
                 Find<Button>("ResetTraffic").Visibility = Visibility.Visible;
                 ResetTraffic();
                 trafficTimer.Start();
@@ -429,9 +524,9 @@ namespace DualRoute
             if (monitor != null) monitor.Dispose();
             monitor = null;
             foreach (var row in rows) row.RecordTraffic(null, 0);
-            Find<Button>("Monitor").Content = "开始监测";
+            SetSwitch(monitorSwitch, false);
             Find<Button>("ResetTraffic").Visibility = Visibility.Collapsed;
-            Find<TextBlock>("Monitoring").Text = "流量未监测";
+            Find<TextBlock>("Monitoring").Text = "未开启";
             Find<TextBlock>("Monitoring").Foreground = quiet;
         }
 
@@ -498,13 +593,13 @@ namespace DualRoute
                 if (availablePath != null && decisions != null) decisions.TryGetValue(availablePath, out family);
                 if (family != row.AppliedFamily) changed = true;
                 row.AppliedFamily = family;
-                if (availablePath == null) row.ShowEffective("找不到文件", "应用可能已更新或迁移，请从新窗口重新添加。", warn, neutralBadge);
+                if (availablePath == null) row.ShowEffective("找不到文件", "应用可能已更新或迁移，请从新窗口重新添加。", warn, warningBadge);
                 else if (row.Selected == Mode.Windows) row.ShowEffective("跟随 Windows", row.PolicyHelp, muted, neutralBadge);
-                else if (session == null) row.ShowEffective("已暂停", "策略已保存。启用规则后才会限制出站协议。", warn, pausedBadge);
+                else if (session == null) row.ShowEffective("已暂停", "策略已保存。启用规则后才会限制出站协议。", muted, neutralBadge);
                 else if (family == Family.IPv4) row.ShowEffective("仅 IPv4", "阻止 IPv6 出站连接。已建立的连接在下一次收发时复查，保留本机回环。", mint, greenBadge);
                 else if (family == Family.IPv6) row.ShowEffective("仅 IPv6", "阻止 IPv4 出站连接。已建立的连接在下一次收发时复查，保留本机回环。", lilac, purpleBadge);
                 else if (snapshot == null) row.ShowEffective("等待探测", "探测结束前跟随 Windows。", muted, neutralBadge);
-                else row.ShowEffective("跟随 Windows", "两种协议的探测点均未连通，当前允许两种协议。", warn, neutralBadge);
+                else row.ShowEffective("跟随 Windows", "两种协议的探测点均未连通，当前允许两种协议。", warn, warningBadge);
             }
 
             bool eligible = rows.Any(row => row.Selected != Mode.Windows && row.Profile.ProgramPaths.Any(path => !missing.Contains(path)));
@@ -525,37 +620,31 @@ namespace DualRoute
             }
             else if (active)
             {
-                label = coveredFiles > 0 ? "规则已启用" : "已启用，暂无限制";
-                hint = coveredFiles > 0 ? "正在限制 " + limited + " 个应用的联网协议，覆盖 " + coveredFiles + " 个程序。"
-                    : eligible ? "等待探测结果或网络恢复，当前不限制协议。" : "还没有可执行的规则，当前不限制协议。";
+                label = coveredFiles > 0 ? "全部规则已启用" : "已启用，暂无限制";
+                hint = coveredFiles > 0 ? "已限制 " + limited + " 个应用，覆盖 " + coveredFiles + " 个程序。"
+                    : eligible ? "等待探测或网络恢复，暂不限制协议。" : "没有可执行的规则，暂不限制协议。";
             }
             else if (paused)
             {
-                label = "规则已暂停";
-                hint = "已保存 " + rows.Count + " 条规则，当前不限制联网协议。";
+                label = "全部规则已暂停";
+                hint = "已保存 " + rows.Count + " 条规则，当前不限制协议。";
             }
             else
             {
                 label = rows.Count == 0 ? "开始设置应用规则" : "当前不限制协议";
                 hint = rows.Count == 0 ? "选择一个应用，为它指定联网方式。" :
-                    rows.All(row => row.Selected == Mode.Windows) ? "所有应用都跟随 Windows。选择其他策略后可启用。" : "请检查缺失的程序文件，重新添加应用。";
+                    rows.All(row => row.Selected == Mode.Windows) ? "所有应用都跟随 Windows。可更改策略。" : "请检查缺失的程序文件，重新添加应用。";
             }
-            var accent = !readable || paused || (active && coveredFiles == 0) ? warn : mint;
             Find<TextBlock>("StateLabel").Text = label;
             Find<TextBlock>("StateHint").Text = hint;
-            Find<Border>("StateIcon").Background = accent == warn ? pausedBadge : greenBadge;
-            var symbol = Find<System.Windows.Shapes.Path>("StateSymbol");
-            symbol.Stroke = accent;
-            symbol.Data = (Geometry)Window.FindResource(active && coveredFiles > 0 ? "RunningGlyph" : paused ? "PausedGlyph" : "SetupGlyph");
+            SetSwitch(toggle, active);
             Find<TextBlock>("StateCaption").Text = active ? "暂停后将解除限制" : elevated ? "对全部规则生效" : "需要管理员权限";
-            Find<TextBlock>("ToggleLabel").Text = active ? "暂停规则" : "启用规则";
-            toggle.Style = (Style)Window.FindResource(active ? typeof(Button) : (object)"PrimaryButton");
             toggle.IsEnabled = readable && (active || eligible);
             toggle.ToolTip = toggle.IsEnabled ? "启用需要管理员权限。暂停会撤销已启用的规则。" : "先添加应用并选择一项联网策略。";
             Find<FrameworkElement>("ToggleArea").Visibility = toggle.IsEnabled ? Visibility.Visible : Visibility.Collapsed;
             Find<Button>("FirstApp").Visibility = !toggle.IsEnabled && readable ? Visibility.Visible : Visibility.Collapsed;
             add.IsEnabled = readable;
-            add.Visibility = toggle.IsEnabled ? Visibility.Visible : Visibility.Collapsed;
+            Find<Button>("AddHere").IsEnabled = readable;
         }
 
         // A focused, closed ComboBox otherwise changes the live rule while scrolling.
@@ -574,10 +663,12 @@ namespace DualRoute
             bool filtering = search.Text.Trim().Length != 0;
             Find<FrameworkElement>("TrafficBar").Visibility = rows.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
             Find<FrameworkElement>("EmptyRules").Visibility = rows.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
-            Find<FrameworkElement>("SearchArea").Visibility = rows.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+            search.IsEnabled = rows.Count > 0;
+            Find<Button>("AddHere").Visibility = selectedApp == null && rows.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
             Find<FrameworkElement>("NoMatches").Visibility = rows.Count > 0 && visibleRules.IsEmpty ? Visibility.Visible : Visibility.Collapsed;
-            Find<FrameworkElement>("RuleTable").Visibility = visibleRules.IsEmpty ? Visibility.Collapsed : Visibility.Visible;
-            Find<TextBlock>("RuleCount").Text = filtering ? ruleList.Items.Count + " / " + rows.Count : rows.Count.ToString();
+            Find<FrameworkElement>("RuleTable").Visibility = visibleRules.IsEmpty || history[position] == "TrafficPage" ? Visibility.Collapsed : Visibility.Visible;
+            Find<FrameworkElement>("TrafficSummary").Visibility = visibleRules.IsEmpty || history[position] == "Overview" ? Visibility.Collapsed : Visibility.Visible;
+            Find<TextBlock>("RuleCount").Text = selectedApp != null ? "" : filtering ? ruleList.Items.Count + " / " + rows.Count : rows.Count.ToString();
             Find<Button>("ClearSearch").Visibility = search.Text.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
             Find<TextBlock>("SearchHint").Visibility = search.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
         }
@@ -603,6 +694,10 @@ namespace DualRoute
             measuring = true;
             probeButton.IsEnabled = false;
             Find<TextBlock>("ProbeTime").Text = "正在探测…";
+            var rotation = Find<RotateTransform>("RefreshRotation");
+            if (SystemParameters.ClientAreaAnimation)
+                rotation.BeginAnimation(RotateTransform.AngleProperty, new DoubleAnimation(0, 360, TimeSpan.FromSeconds(1))
+                    { RepeatBehavior = RepeatBehavior.Forever });
             try
             {
                 snapshot = await NetworkProbe.Measure();
@@ -624,6 +719,7 @@ namespace DualRoute
             }
             finally
             {
+                rotation.BeginAnimation(RotateTransform.AngleProperty, null);
                 measuring = false;
                 if (!closed) probeButton.IsEnabled = true;
             }
@@ -637,9 +733,10 @@ namespace DualRoute
             Find<ContentControl>("Probe" + protocol).Content = new
             {
                 Protocol = "IPv" + protocol,
-                Latency = times.Length == 0 ? "—" : Math.Round(times.Average()).ToString(),
+                Latency = times.Length == 0 ? "—" : Math.Round(times.Average()) + " ms",
                 Reach = pending ? "等待探测" : samples.Length == 0 ? "探测失败" : times.Length + " / " + samples.Length + " 连通",
-                Status = pending ? quiet : times.Length == 0 ? warn : (protocol == "4" ? mint : lilac),
+                Status = pending ? Brushes.LightGray : times.Length == 0 ? Brushes.OrangeRed :
+                    times.Length == samples.Length ? Brushes.MediumSeaGreen : Brushes.Orange,
                 Ali = SampleTime(samples, 0),
                 Cloudflare = SampleTime(samples, 1)
             };
@@ -702,6 +799,7 @@ namespace DualRoute
                 if (!Save(updated)) return;
                 if (added != null) rows.Add(added);
                 else existing.SetProfile(profile);
+                Navigate("Overview");
                 search.Clear();
                 if (added != null) Find<ScrollViewer>("RuleScroll").ScrollToEnd();
                 SetNotice((added == null ? "已更新「" : "已添加「") + profile.Name + "」，对应 " + profile.ProgramPaths.Count
@@ -746,7 +844,11 @@ namespace DualRoute
             if (button.Name != "RemoveRule" || !Save(rows.Where(item => item != row).Select(item => item.Profile))) return;
             removed = row.Profile;
             removedIndex = rows.IndexOf(row);
+            if (selectedApp == row) Navigate("Overview");
+            position -= history.Take(position).Count(page => page == row.Path);
+            history.RemoveAll(page => page == row.Path);
             rows.Remove(row);
+            ShowPage();
             if (rows.Count == 0) search.Clear();
             undo.Visibility = Visibility.Visible;
             undo.ToolTip = "恢复「" + row.Name + "」及原策略 (Ctrl+Z)";
@@ -763,6 +865,7 @@ namespace DualRoute
             profiles.Insert(removedIndex, removed);
             if (!Save(profiles)) return;
             rows.Insert(removedIndex, restored);
+            Navigate("Overview");
             search.Clear();
             SetNotice("已恢复「" + restored.Name + "」及原策略。", false);
             Reconcile(true);
@@ -773,7 +876,6 @@ namespace DualRoute
         {
             var details = Launcher.Load<Window>("RuleDetails.xaml");
             details.Owner = Window;
-            Launcher.DarkTitlebar(details);
             details.DataContext = row;
             details.ShowDialog();
         }
@@ -799,7 +901,6 @@ namespace DualRoute
         {
             var help = Launcher.Load<Window>("PolicyHelp.xaml");
             help.Owner = Window;
-            Launcher.DarkTitlebar(help);
             ((ItemsControl)help.FindName("Policies")).ItemsSource = PolicyChoice.All;
             help.ShowDialog();
         }
