@@ -80,7 +80,7 @@
                     </ItemsControl>
                 </Border>
                 <TextBlock Text="为什么同时看到 IPv4 和 IPv6？" Style="{StaticResource SectionTitle}" FontSize="14" Margin="2,16,2,6"/>
-                <TextBlock Text="自动建议不会阻断连接，点侧栏应用可查看依据。优先策略会限制另一族，等待复测、环境不明、检测到代理或证据过期时跟随 Windows。要固定一种协议，请选择「仅 IPv4」或「仅 IPv6」并启用规则。"
+                <TextBlock Text="自动建议不会阻断连接。优先策略需手动开启公网探测，可能计费，等待复测、环境不明、检测到代理或证据过期时跟随 Windows。仅 IPv6 依赖运行中的动态规则，无法保证零扣费。"
                            Style="{StaticResource Explanation}" Margin="2,0"/>
                 <TextBlock Text="点应用名可查看程序文件。TCP 连接数包含入站和空闲连接。切换策略后，Windows 会在已有出站连接下次收发数据时复查，传输可能中断。如果对方只支持被阻止的协议，应用可能无法连接。"
                            Style="{StaticResource Explanation}" Margin="2,4,2,0"/>
