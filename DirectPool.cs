@@ -46,7 +46,7 @@ namespace DualRoute
             idle.Clear();
         }
 
-        private Connection Take(string origin, IPAddress[] allowed)
+        private Connection Take(string origin, IPAddress[] allowed, Family preferIdle)
         {
             foreach (var c in idle.ToArray())
             {
@@ -55,7 +55,9 @@ namespace DualRoute
                 catch (SocketException) { stale = true; }
                 if (stale) { idle.Remove(c); c.Dispose(); }
             }
-            var match = idle.LastOrDefault(c => c.Origin == origin && allowed.Contains(c.Address));
+            var eligible = idle.Where(c => c.Origin == origin && allowed.Contains(c.Address));
+            var match = preferIdle == Family.Any ? null : eligible.LastOrDefault(c => FamilyOf(c.Address) == preferIdle);
+            if (match == null) match = eligible.LastOrDefault();
             if (match != null) idle.Remove(match);
             return match;
         }
@@ -127,7 +129,7 @@ namespace DualRoute
         }
 
         internal TransferResult Get(TransferRequest request, string part, Family family, IPAddress[] addresses,
-            CancellationToken cancel, Func<bool> current)
+            CancellationToken cancel, Func<bool> current, Family preferIdle)
         {
             var allowed = addresses.Where(ip => !ip.IsIPv4MappedToIPv6 && (family == Family.Any || FamilyOf(ip) == family)).ToArray();
             var result = new TransferResult { Used = family, ExitCode = 7, BeforeRequest = true };
@@ -138,7 +140,7 @@ namespace DualRoute
                 (uri.IsDefaultPort ? "" : ":" + uri.Port);
             string origin = uri.Scheme + "://" + authority;
             var watch = Stopwatch.StartNew();
-            var connection = Take(origin, allowed);
+            var connection = Take(origin, allowed, preferIdle);
             result.Reused = connection != null;
             if (connection == null)
             {

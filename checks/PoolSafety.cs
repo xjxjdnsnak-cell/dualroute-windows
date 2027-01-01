@@ -190,6 +190,7 @@ namespace DualRoute
                 using (var limit = new CancellationTokenSource(5000))
                 {
                     var result = Engine.Run(request, limit.Token);
+                    Check(request.Mode == TransferMode.Performance || !result.QuickContext, "shortcut on protected policy");
                     string name = request.Target.Segments.Last();
                     var hits = Server.Snapshot();
                     var actual = hits.Where(h => h.Path == name).ToArray();
@@ -270,6 +271,41 @@ namespace DualRoute
             }
             Check(s.Server.Snapshot().Count(h => h.Used == Family.IPv4) == 1 &&
                 s.Engine.Reserved4 == Size, "one shared reservation must permit exactly one IPv4 GET");
+        }
+
+        private static void HostContext(Session s)
+        {
+            s.Seed();
+            var paid = s.Send(s.Request("paid"), Family.IPv4, true);
+            var p = s.Send(s.Request("allowed", TransferMode.Performance), Family.IPv4, true);
+            var again = s.Send(s.Request("allowed-again", TransferMode.Performance), Family.IPv4, true);
+            Check(paid.SocketId == p.SocketId && p.SocketId == again.SocketId, "missing actual IPv4 reuse");
+            s.Send(s.Request("strict", TransferMode.Strict6), Family.IPv6, true);
+            var denied = s.Request("denied");
+            denied.AllowPaid4 = false;
+            s.Send(denied, Family.IPv6, true);
+            var exhausted = s.Request("exhausted");
+            exhausted.Budget4 = Size;
+            s.Send(exhausted, Family.IPv6, true);
+            var active = s.Send(s.Request("before", TransferMode.Performance), Family.Any, true);
+            s.Engine.Invalidate();
+            var fresh = s.Send(s.Request("after", TransferMode.Performance), Family.Any, true);
+            Check(active.SocketId != fresh.SocketId && s.Engine.Reserved4 == Size, "host reset or reservation");
+
+            // Only this smoke process sees the dummy setting. Requests are
+            // always explicit loopback sockets, never routed to the proxy.
+            const string name = "HTTPS_PROXY";
+            string previous = Environment.GetEnvironmentVariable(name);
+            Hit changed;
+            try
+            {
+                Environment.SetEnvironmentVariable(name, "http://127.0.0.1:1/" + Guid.NewGuid().ToString("N"));
+                changed = s.Send(s.Request("proxy-on", TransferMode.Performance), Family.Any, true);
+                Check(fresh.SocketId != changed.SocketId, "process proxy change retained connection");
+            }
+            finally { Environment.SetEnvironmentVariable(name, previous); }
+            var restored = s.Send(s.Request("proxy-restored", TransferMode.Performance), Family.Any, true);
+            Check(restored.SocketId != changed.SocketId && s.Engine.Reserved4 == Size, "proxy restore or reservation");
         }
 
         private static void Invalidation(Session s)
@@ -401,11 +437,18 @@ namespace DualRoute
             {
                 foreach (Action<Session> test in new Action<Session>[] { Restrictions, Contention, Invalidation, Faults, PaidFailures })
                 using (var origin = new Origin())
-                using (var engine = new TransferEngine(TransferVariant.Adaptive, true))
+                using (var engine = new TransferEngine())
                 {
                     var session = new Session(origin, engine, directory);
                     test(session);
                     session.Verify(log, test.Method.Name);
+                }
+                using (var origin = new Origin())
+                using (var engine = new TransferEngine(TransferVariant.Selective, true, true, false, true))
+                {
+                    var session = new Session(origin, engine, directory);
+                    HostContext(session);
+                    session.Verify(log, "HostContext");
                 }
                 CheckExit(id, log);
             }

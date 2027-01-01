@@ -22,6 +22,7 @@ namespace DualRoute
         {
             this.stream = stream;
             this.result = result;
+            result.ReadMs = 0;
             this.clock = clock;
         }
 
@@ -29,7 +30,9 @@ namespace DualRoute
         {
             if (pos < end) return true;
             pos = 0;
+            long start = Stopwatch.GetTimestamp();
             end = stream.Read(buffer, 0, buffer.Length);
+            result.ReadMs += (Stopwatch.GetTimestamp() - start) * 1000.0 / Stopwatch.Frequency;
             if (end == 0) return false;
             if (result.FirstByteMs < 0) result.FirstByteMs = clock.Elapsed.TotalMilliseconds;
             return true;

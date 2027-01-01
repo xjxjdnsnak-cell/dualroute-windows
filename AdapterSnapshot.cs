@@ -8,7 +8,8 @@ namespace DualRoute
 {
     // Windows x64 IP_ADAPTER_ADDRESSES_LH through FirstGatewayAddress.
     // Read the same fields as ObservationContext without per-adapter metadata
-    // queries. No cache: both ends of every explicit transfer are sampled.
+    // queries. NetworkWindow controls when an authorized performance task
+    // may use a previous full snapshot after checking current network state.
     internal static class AdapterSnapshot
     {
         [StructLayout(LayoutKind.Explicit, Size = 216)]

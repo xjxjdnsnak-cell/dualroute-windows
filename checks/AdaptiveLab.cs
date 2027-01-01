@@ -8,6 +8,7 @@ using System.Linq;
 using System.Net;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 
@@ -19,6 +20,9 @@ namespace DualRoute
     {
         private static readonly CultureInfo Invariant = CultureInfo.InvariantCulture;
         private static readonly string[] Scenarios = { "healthy", "pair", "reverse", "drift", "intermittent", "network", "noexplore", "sizes" };
+        private static readonly string[] Extra = { "small", "fast4", "fast6", "subtle", "silent" };
+        private const string Stages = ",context_ms,prepare_ms,transfer_ms,finish_ms,read_ms,quick_context,sha256";
+        private static readonly Dictionary<int, string> Digests = new Dictionary<int, string>();
         private static readonly byte[] Payload = Enumerable.Range(0, 5 * 1048576).Select(i => (byte)(i % 251)).ToArray();
         private static readonly byte[] VerifyBuffer = new byte[65536];
         private const string Header = "seed,split,scenario,reuse,arm,session,task,step,service,bytes,ok,status,family,ms,ttfb_ms,connect_ms,conn_id,new_conn,rx4,rx6,tx4,tx6,cpu_ms,peak_bytes,interruptions,explore,reason,env,delay4_ms,delay6_ms,fault4,fault6,change_at,order,allowed,reported_reuse";
@@ -30,8 +34,8 @@ namespace DualRoute
 
         private sealed class Options
         {
-            public int Seed, Count, Session;
-            public bool ObserveHost, Immediate, LegacyPair;
+            public int Seed, Count, Session, IdleMs;
+            public bool ObserveHost, Immediate, LegacyPair, Hash, V4First;
             public string Csv, Arms, Reuse, Split;
             public string[] Cases;
 
@@ -45,6 +49,8 @@ namespace DualRoute
                 {
                     string key = args[i];
                     if (key == "--host-context") { ObserveHost = true; continue; }
+                    if (key == "--v4-first") { V4First = true; continue; }
+                    if (key == "--sha") { Hash = true; continue; }
                     if (key == "--legacy-pair") { LegacyPair = true; continue; }
                     if (key == "--immediate-check") { ObserveHost = Immediate = true; continue; }
                     if (key == "--adaptive-lab" || key == "--quick") continue;
@@ -54,6 +60,7 @@ namespace DualRoute
                     {
                         case "--seed": Seed = Int32.Parse(value, Invariant); break;
                         case "--count": Count = Int32.Parse(value, Invariant); break;
+                        case "--idle-ms": IdleMs = Int32.Parse(value, Invariant); break;
                         case "--session": Session = Int32.Parse(value, Invariant); break;
                         case "--csv": Csv = Path.GetFullPath(value); break;
                         case "--split": Split = value; break;
@@ -70,9 +77,11 @@ namespace DualRoute
                     Cases = new[] { "pair" };
                 }
                 Require(Seed >= 0 && Count >= 1 && Count <= 1000 && Session >= 1, "seed/count/session");
+                Require(IdleMs >= 0 && IdleMs <= 60000, "idle delay out of range");
                 Require(Split == "dev" || Split == "holdout", "split must be dev or holdout");
-                Require(Arms.Length != 0 && Arms.All(c => c >= 'A' && c <= 'G') && Arms.Distinct().Count() == Arms.Length, "arms A-G");
-                Require(Cases.All(Scenarios.Contains) && Cases.Distinct().Count() == Cases.Length, "unknown or repeated scenario");
+                Require(Arms.Length != 0 && Arms.All(c => "ABCDEFGIJKNW".Contains(c)) && Arms.Distinct().Count() == Arms.Length, "unknown arms");
+                if (Arms.Any(c => "IJKN".Contains(c))) ObserveHost = true;
+                Require(Cases.All(c => Scenarios.Contains(c) || Extra.Contains(c)) && Cases.Distinct().Count() == Cases.Length, "unknown or repeated scenario");
                 Require(Reuse == "0" || Reuse == "1" || Reuse == "both", "reuse must be 0, 1 or both");
                 if (Csv == null) Csv = Path.Combine(root, "adaptive-" + Split + "-" + Seed + "-" + Session + ".csv");
                 Require(Csv.Length > 3 && Csv[1] == ':' && Csv.EndsWith(".csv", StringComparison.OrdinalIgnoreCase)
@@ -94,7 +103,7 @@ namespace DualRoute
         private static IEnumerable<Work> Trace(Options options, string scenario)
         {
             int n = options.Count;
-            int key = unchecked(options.Seed * 7907 + Array.IndexOf(Scenarios, scenario) * 2179);
+            int key = unchecked(options.Seed * 7907 + ScenarioIndex(scenario) * 2179);
             var random = new Random(options.Split == "dev" ? key : key ^ 0x4a9365);
             bool flip = random.Next(2) == 0;
             int change = 1 + Math.Max(1, (int)(n * (0.4 + 0.2 * random.NextDouble())));
@@ -120,6 +129,16 @@ namespace DualRoute
                 switch (scenario)
                 {
                     case "healthy": slow = 0; break;
+                    case "small": slow = 0; item.Size = random.Next(1, 5) * 16384; break;
+                    case "fast4": slow4 = false; break;
+                    case "fast6": slow4 = true; break;
+                    case "subtle": slow4 = false; slow = random.Next(5, 16); break;
+                    case "silent":
+                        item.ChangeAt = change;
+                        fast = 32;
+                        slow4 = true;
+                        if (task >= change) slow = 0;
+                        break;
                     case "pair": slow4 ^= step == 2; break;
                     case "reverse":
                     case "network":
@@ -380,7 +399,7 @@ namespace DualRoute
             private IntPtr session, connection;
             private readonly byte[] buffer = new byte[65536];
 
-            public void Download(Uri target, string output, TransferResult result)
+            public void Download(Uri target, string output, TransferResult result, bool prepared)
             {
                 var started = Stopwatch.StartNew();
                 IntPtr request = IntPtr.Zero;
@@ -406,7 +425,7 @@ namespace DualRoute
                     if (!WinHttpQueryHeaders(request, 0x20000013, IntPtr.Zero, out status, ref length, IntPtr.Zero))
                         throw new Win32Exception();
                     result.Status = (int)status;
-                    using (var file = new FileStream(output, FileMode.CreateNew, FileAccess.Write))
+                    using (var file = new FileStream(output, prepared ? FileMode.Truncate : FileMode.CreateNew, FileAccess.Write))
                     {
                         int n;
                         while (WinHttpReadData(request, buffer, buffer.Length, out n))
@@ -457,35 +476,81 @@ namespace DualRoute
             }
         }
 
+        private static int ScenarioIndex(string scenario)
+        {
+            int i = Array.IndexOf(Scenarios, scenario);
+            return i >= 0 ? i : Scenarios.Length + Array.IndexOf(Extra, scenario);
+        }
+
+        private static string Digest(int size)
+        {
+            string value;
+            if (!Digests.TryGetValue(size, out value))
+                using (var hash = SHA256.Create())
+                    Digests[size] = value = BitConverter.ToString(hash.ComputeHash(Payload, 0, size)).Replace("-", "");
+            return value;
+        }
+
         private sealed class Client : IDisposable
         {
             public readonly char Name;
             public readonly bool Reuse;
             private NativeHttp native;
             private TransferEngine engine;
-            private static readonly TransferVariant[] Variants = { TransferVariant.Legacy, TransferVariant.Default,
-                TransferVariant.Classic, TransferVariant.Fixed, TransferVariant.Adaptive };
+            public bool Engine { get { return Name != 'A' && Name != 'B' && Name != 'W'; } }
+            private static readonly Dictionary<char, TransferVariant> Variants = new Dictionary<char, TransferVariant>
+            {
+                {'C', TransferVariant.Legacy}, {'D', TransferVariant.Default}, {'E', TransferVariant.Classic},
+                {'F', TransferVariant.Fixed}, {'G', TransferVariant.Adaptive}, {'I', TransferVariant.Default},
+                {'J', TransferVariant.Adaptive}, {'K', TransferVariant.Fixed}, {'N', TransferVariant.Selective}
+            };
 
             private readonly Options options;
             public Client(char name, bool reuse, Options options) { Name = name; Reuse = reuse; this.options = options; }
 
             public TransferResult Fetch(TransferRequest request)
             {
-                if (Name >= 'C')
+                if (Engine)
                 {
-                    if (engine == null) engine = new TransferEngine(Variants[Name - 'C'], Reuse, options.ObserveHost, options.Immediate);
+                    if (engine == null) engine = new TransferEngine(Variants[Name], Reuse, options.ObserveHost,
+                        options.Immediate, "IJKN".Contains(Name), options.V4First);
                     return engine.Run(request);
                 }
                 var result = new TransferResult();
-                if (Name == 'A')
+                bool protectedFile = Name == 'W';
+                string file = protectedFile ? Path.ChangeExtension(request.Output, ".part") : request.Output;
+                var watch = Stopwatch.StartNew();
+                try
                 {
-                    if (native == null) native = new NativeHttp();
-                    native.Download(request.Target, request.Output, result);
-                    if (!Reuse) native.Dispose();
+                    if (protectedFile)
+                    {
+                        TransferEngine.Validate(request);
+                        using (File.Open(file, FileMode.CreateNew, FileAccess.Write, FileShare.None)) { }
+                        TransferEngine.MarkInternet(file);
+                    }
+                    result.PrepareMs = watch.Elapsed.TotalMilliseconds;
+                    if (Name == 'B') RawCurl(request.Target, file, result);
+                    else
+                    {
+                        if (native == null) native = new NativeHttp();
+                        native.Download(request.Target, file, result, protectedFile);
+                        if (!Reuse) native.Dispose();
+                    }
+                    result.TransferMs = watch.Elapsed.TotalMilliseconds - result.PrepareMs;
+                    result.Success &= result.Bytes == request.ExpectedBytes;
+                    if (result.Success && request.Sha256.Length != 0)
+                        using (var hash = SHA256.Create())
+                        using (var input = File.OpenRead(file))
+                            result.Success = BitConverter.ToString(hash.ComputeHash(input)).Replace("-", "") == request.Sha256;
+                    if (protectedFile && result.Success)
+                    {
+                        if (!TransferEngine.HasInternetMark(file)) TransferEngine.MarkInternet(file);
+                        File.Move(file, request.Output);
+                    }
+                    result.FinishMs = watch.Elapsed.TotalMilliseconds - result.PrepareMs - result.TransferMs;
+                    return result;
                 }
-                else RawCurl(request.Target, request.Output, result);
-                result.Success &= result.Bytes == request.ExpectedBytes;
-                return result;
+                finally { if (protectedFile && File.Exists(file)) File.Delete(file); }
             }
 
             public void Dispose()
@@ -522,7 +587,8 @@ namespace DualRoute
             {
                 Target = origin.Arm(exchange, completed), Mode = TransferMode.Performance, AllowPaid4 = true,
                 Lab = true, EnvironmentId = work.EnvironmentId, Service = work.Service, ExpectedBytes = work.Size,
-                Explore = scenario != "noexplore" && client.Name >= 'C' && client.Name != 'D' &&
+                Sha256 = options.Hash ? Digest(work.Size) : "",
+                Explore = scenario != "noexplore" && "CEFGJKN".Contains(client.Name) &&
                     (!options.LegacyPair || work.Task >= 2 && work.Task <= 8),
                 Output = Path.Combine(directory, Guid.NewGuid().ToString("N") + ".dat")
             };
@@ -536,7 +602,7 @@ namespace DualRoute
                 origin.Check(completed + 1);
                 lock (exchange)
                 {
-                    bool engine = client.Name >= 'C';
+                    bool engine = client.Engine;
                     Require(exchange.Count == 1 && result.Status == exchange.Status, "request or HTTP status mismatch");
                     Require(exchange.Fresh || client.Reuse, "unexpected reuse in fresh arm");
                     Require(!engine || exchange.Fresh != result.Reused, "reported reuse differs from origin");
@@ -544,8 +610,10 @@ namespace DualRoute
                     Require(!result.Explored || request.Explore, "unauthorized exploration");
                     Require(result.Bytes == exchange.Sent, "client bytes differ from origin");
                     Require(result.Success == (exchange.Fault == "none"), "unexpected task outcome");
-                    if (result.Success || !engine && result.Bytes != 0) VerifyFile(request.Output, result.Bytes);
-                    if (engine && !result.Success) Require(!File.Exists(request.Output), "failed body published");
+                    bool guarded = engine || client.Name == 'W';
+                    if (result.Success || !guarded && result.Bytes != 0) VerifyFile(request.Output, result.Bytes);
+                    if (guarded && !result.Success) Require(!File.Exists(request.Output), "failed body published");
+                    if (guarded && result.Success) Require(TransferEngine.HasInternetMark(request.Output), "lost Internet zone");
 
                     bool four = exchange.Used == Family.IPv4;
                     // No free-text fields. tx4/tx6 count request body only, always zero for these GETs.
@@ -557,7 +625,9 @@ namespace DualRoute
                         result.PeakBytes == 0 ? "" : result.PeakBytes.ToString(Invariant),
                         0, result.Explored ? 1 : 0, result.Success ? "ok" : exchange.Fault,
                         work.EnvironmentId, work.Delay4, work.Delay6, work.Fault4, work.Fault6,
-                        work.ChangeAt, order, request.Explore ? 1 : 0, engine ? (result.Reused ? "1" : "0") : ""
+                        work.ChangeAt, order, request.Explore ? 1 : 0, engine ? (result.Reused ? "1" : "0") : "",
+                        Metric(result.ContextMs), Metric(result.PrepareMs), Metric(result.TransferMs), Metric(result.FinishMs),
+                        Metric(result.ReadMs), result.QuickContext ? 1 : 0, options.Hash ? 1 : 0
                     };
                     return String.Join(",", fields.Select(value => Convert.ToString(value, Invariant)));
                 }
@@ -586,8 +656,11 @@ namespace DualRoute
                 {
                     log.WriteLine("Local HTTP/1.1; wall ms per GET; CPU includes fixture and child; peak_bytes sampled child only.");
                     log.WriteLine("A WinHTTP, B system curl, C legacy, D default, E classic, F fixed, G adaptive.");
+                    log.WriteLine("W WinHTTP with guarded save. Fast context I default, J adaptive 1.6, K fixed, N selective 1.7. Timed SHA-256 " + options.Hash);
                     log.WriteLine("B/C fresh only. Delays are requested sleeps, not measured times. Bytes are body only.");
                     log.WriteLine("CSV " + options.Csv);
+                    if (options.IdleMs > 0) log.WriteLine("Between-task idle ms (outside timers) " + options.IdleMs);
+                    if (options.V4First) log.WriteLine("Engine loopback order IPv4 first. Native client order unchanged.");
                     if (options.LegacyPair) log.WriteLine("Published 1.5 two-routes rounds -1 to 16; seed varies arm order only.");
                     if (options.ObserveHost)
                     {
@@ -607,7 +680,7 @@ namespace DualRoute
                             log.WriteLine(String.Format(Invariant, "Host context matched, reference_ms={0:F3}, direct_ms={1:F3}", first, second));
                         }
                     }
-                    csv.WriteLine(Header);
+                    csv.WriteLine(Header + Stages);
                     foreach (string scenario in options.Cases)
                     {
                         var clients = new List<Client>();
@@ -617,11 +690,12 @@ namespace DualRoute
                             if (options.Reuse != "0" && arm != 'B' && arm != 'C') clients.Add(new Client(arm, true, options));
                         }
                         Require(clients.Count > 0, "B/C have no pooled variant");
-                        var random = new Random(options.Seed ^ (Array.IndexOf(Scenarios, scenario) * 7901));
+                        var random = new Random(options.Seed ^ (ScenarioIndex(scenario) * 7901));
                         try
                         {
                             foreach (var task in Trace(options, scenario).GroupBy(work => work.Task))
                             {
+                                if (task.Key > 1 && options.IdleMs > 0) Thread.Sleep(options.IdleMs);
                                 // Each client receives the same task before the next
                                 // task begins. Randomize the order, never the trace.
                                 for (int i = clients.Count - 1; i > 0; i--)

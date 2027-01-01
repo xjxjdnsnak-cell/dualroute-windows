@@ -30,6 +30,10 @@ namespace DualRoute
         public string Reason;
         internal int ExitCode, Status;
         internal bool BeforeRequest, Reused, Explored;
+        // Aggregate timing only. ReadMs measures time inside socket/TLS reads,
+        // never a substitute for the end-to-end result or a billable byte count.
+        internal double ReadMs = -1, ContextMs, PrepareMs, TransferMs, FinishMs;
+        internal bool QuickContext;
         public decimal Estimate(TransferRequest request)
         {
             return Bytes / 1000000000m * (Used == Family.IPv4 ? request.UnitPrice4 : request.UnitPrice6);

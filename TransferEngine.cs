@@ -23,7 +23,9 @@ namespace DualRoute
         private readonly TransferVariant variant;
         private readonly DirectPool pool;
         private readonly bool observeHostInLab;
+        private readonly bool labV4First;
         private readonly bool immediateCheck;
+        private readonly NetworkWindow network;
         private PendingSample pending;
 
         // A completed file is available immediately. The short-lived observation
@@ -44,13 +46,16 @@ namespace DualRoute
         // queue so that selection, reservation and socket checkout remain atomic.
         private readonly SemaphoreSlim gate = new SemaphoreSlim(1, 1);
 
-        public TransferEngine() : this(TransferVariant.Adaptive, true) { }
+        public TransferEngine() : this(TransferVariant.Selective, true, false, false, true) { }
 
-        internal TransferEngine(TransferVariant variant, bool reuse, bool observeHostInLab = false, bool immediateCheck = false)
+        internal TransferEngine(TransferVariant variant, bool reuse, bool observeHostInLab = false,
+            bool immediateCheck = false, bool fastContext = false, bool labV4First = false)
         {
             this.variant = variant;
             this.observeHostInLab = observeHostInLab;
+            this.labV4First = labV4First;
             this.immediateCheck = immediateCheck;
+            if (fastContext) network = new NetworkWindow();
             pool = new DirectPool(reuse);
         }
 
@@ -62,6 +67,7 @@ namespace DualRoute
                 disposed = true;
                 pending = null;
                 pool.Dispose();
+                if (network != null) network.Dispose();
                 services.Clear();
                 resolutions.Clear();
             }
@@ -76,21 +82,43 @@ namespace DualRoute
         private static extern SafeFileHandle CreateFileW(string path, uint access, uint share, IntPtr security,
             uint disposition, uint attributes, IntPtr template);
 
-        // .NET Framework path checks can reject NTFS alternate stream syntax.
-        // Preflight before the request, then mark again after the writer closes it.
+        private static readonly byte[] Zone = Encoding.ASCII.GetBytes("[ZoneTransfer]\r\nZoneId=3\r\n");
+
+        private static bool MatchesZone(Stream file)
+        {
+            if (file.Length != Zone.Length) return false;
+            var data = new byte[Zone.Length];
+            int position = 0;
+            while (position < data.Length)
+            {
+                int n = file.Read(data, position, data.Length - position);
+                if (n == 0) return false;
+                position += n;
+            }
+            return data.SequenceEqual(Zone);
+        }
+
+        internal static bool HasInternetMark(string path)
+        {
+            using (var handle = CreateFileW(path + ":Zone.Identifier", 0x80000000, 0, IntPtr.Zero, 3, 128, IntPtr.Zero))
+            {
+                if (handle.IsInvalid) return false;
+                using (var file = new FileStream(handle, FileAccess.Read)) return MatchesZone(file);
+            }
+        }
+
+        // Preflight before the GET. Recheck the full alternate stream after
+        // closing the writer and restore a missing/altered mark before publishing.
         internal static void MarkInternet(string path)
         {
-            byte[] data = Encoding.ASCII.GetBytes("[ZoneTransfer]\r\nZoneId=3\r\n");
             using (var handle = CreateFileW(path + ":Zone.Identifier", 0xc0000000, 0, IntPtr.Zero, 2, 128, IntPtr.Zero))
             {
                 if (handle.IsInvalid) throw new IOException("此目录不支持来源标记，请使用本地 NTFS 目录。");
                 using (var file = new FileStream(handle, FileAccess.ReadWrite))
                 {
-                    file.Write(data, 0, data.Length);
+                    file.Write(Zone, 0, Zone.Length);
                     file.Position = 0;
-                    var read = new byte[data.Length];
-                    if (file.Read(read, 0, read.Length) != read.Length || !read.SequenceEqual(data))
-                        throw new IOException("未能验证文件来源标记。");
+                    if (!MatchesZone(file)) throw new IOException("未能验证文件来源标记。");
                 }
             }
         }
@@ -120,9 +148,20 @@ namespace DualRoute
                         throw new ArgumentException("兼容模式需要系统 curl 8.4.0 或更新版本。");
                 }
                 bool simulated = request.Lab && !observeHostInLab;
-                var context = simulated ? new ObservationContext(0, false) : ObservationContext.Read(!legacy);
+                bool quick = false, changed = false;
+                double beforeContext = start.Elapsed.TotalMilliseconds;
+                ObservationContext context;
+                if (simulated) context = new ObservationContext(0, false);
+                else if (!legacy && network != null && request.Mode == TransferMode.Performance && request.AllowPaid4)
+                    context = network.Read(epoch, out quick, out changed);
+                else
+                {
+                    if (network != null) network.Dispose();
+                    context = ObservationContext.Read(!legacy);
+                }
+                double contextMs = start.Elapsed.TotalMilliseconds - beforeContext;
                 string stamp = epoch + "|" + request.EnvironmentId + "|" + (legacy ? "curl/" + ProgramStamp.Read(Curl) : "direct") + "|" + ProgramStamp.Read(Launcher.ExePath);
-                if (stamp != generation || !context.Matches(environment) || !context.Known)
+                if (changed || stamp != generation || !context.Matches(environment) || !context.Known)
                 {
                     pool.Dispose();
                     services.Clear();
@@ -133,8 +172,8 @@ namespace DualRoute
                 else if (pending != null && epoch == Revision)
                 {
                     // Under the same gate, the snapshot before this job is also
-                    // the verification after its predecessor. Never cache a
-                    // snapshot in place of reading the current network.
+                    // the verification after its predecessor. The performance
+                    // shortcut still samples current routes, addresses and proxy.
                     pending.History.Record(pending.Metrics, pending.Completed);
                 }
                 pending = null;
@@ -145,7 +184,9 @@ namespace DualRoute
                 bool numeric = IPAddress.TryParse(host, out literal);
                 IPAddress[] addresses;
                 if (request.Pin6.Length != 0) addresses = new[] { IPAddress.Parse(request.Pin6) };
-                else if (request.Lab) addresses = new[] { IPAddress.IPv6Loopback, IPAddress.Loopback };
+                else if (request.Lab) addresses = labV4First
+                    ? new[] { IPAddress.Loopback, IPAddress.IPv6Loopback }
+                    : new[] { IPAddress.IPv6Loopback, IPAddress.Loopback };
                 else if (numeric) addresses = new[] { literal };
                 else addresses = Dns.GetHostAddresses(host);
                 addresses = addresses.Where(ip => !ip.IsIPv4MappedToIPv6).Distinct().Take(32).ToArray();
@@ -169,7 +210,8 @@ namespace DualRoute
                     services[key] = quality = new AdaptiveQuality(legacy ? TransferVariant.Legacy : variant);
                 }
                 string why;
-                var family = quality.Choose(request, reserved, DateTime.UtcNow, out why);
+                bool dual = addresses.Any(ip => ip.AddressFamily != addresses[0].AddressFamily);
+                var family = quality.Choose(request, reserved, DateTime.UtcNow, out why, dual);
                 if (request.Mode == TransferMode.Performance && !context.Known)
                 {
                     family = Family.Any;
@@ -198,7 +240,9 @@ namespace DualRoute
                     }
                     Func<Family, TransferResult> transfer = selected => legacy ?
                         Fetch(request, part, selected, addresses, numeric, cancel) :
-                        pool.Get(request, part, selected, addresses, cancel, () => epoch == Revision);
+                        pool.Get(request, part, selected, addresses, cancel, () => epoch == Revision,
+                            context.Known && selected == Family.Any ? quality.PreferIdle : Family.Any);
+                    double beforeTransfer = start.Elapsed.TotalMilliseconds;
                     var result = transfer(family);
                     // Only switch before a request: never replay a sent GET,
                     // partial response, TLS failure or redirect.
@@ -215,6 +259,7 @@ namespace DualRoute
                         result = retry;
                     }
 
+                    double afterTransfer = start.Elapsed.TotalMilliseconds;
                     cancel.ThrowIfCancellationRequested();
                     if (result.Success && request.Sha256.Length != 0)
                     {
@@ -229,10 +274,15 @@ namespace DualRoute
                     cancel.ThrowIfCancellationRequested();
                     if (result.Success)
                     {
-                        MarkInternet(part);
+                        if (legacy || network == null || !HasInternetMark(part)) MarkInternet(part);
                         File.Move(part, request.Output);
                     }
                     result.ElapsedMs = start.Elapsed.TotalMilliseconds;
+                    result.ContextMs = contextMs;
+                    result.QuickContext = quick;
+                    result.PrepareMs = beforeTransfer - contextMs;
+                    result.TransferMs = afterTransfer - beforeTransfer;
+                    result.FinishMs = result.ElapsedMs - afterTransfer;
                     result.Explored = quality.Explored;
                     result.Reason = why + (legacy ? "兼容传输。" : result.Reused ? "复用连接。" : "未复用连接。") +
                         (result.Success ? "" : "未完成，HTTP " + result.Status + "，传输代码 " + result.ExitCode + "。");
@@ -247,7 +297,7 @@ namespace DualRoute
                         {
                             History = quality, Completed = DateTime.UtcNow,
                             Metrics = new TransferResult { Success = result.Success, Used = result.Used,
-                                Bytes = result.Bytes, ElapsedMs = result.ElapsedMs }
+                                Bytes = result.Bytes, ElapsedMs = result.ElapsedMs, ReadMs = result.ReadMs }
                         };
                     }
                     if (!same) { Invalidate(); result.Reason += "环境变化或未知，未采纳本次样本。"; }

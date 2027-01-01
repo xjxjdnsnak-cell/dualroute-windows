@@ -15,7 +15,7 @@ namespace DualRoute
         private const long Size = 1024 * 1024;
         private static readonly int[] Horizons = { 1, 3, 5, 10, 20, 50, 100 };
         private static readonly TransferVariant[] Arms = { TransferVariant.Default, TransferVariant.Classic,
-            TransferVariant.Fixed, TransferVariant.Decay, TransferVariant.Adaptive };
+            TransferVariant.Fixed, TransferVariant.Decay, TransferVariant.Adaptive, TransferVariant.Selective };
         private static readonly string[] Scenarios = { "equal", "fast4", "fast6", "reverse", "drift",
             "timeout", "503", "truncate", "quick-connect-slow-body", "slow-connect-quick-body",
             "reuse", "passive-sticky", "passive-natural" };
@@ -71,6 +71,7 @@ namespace DualRoute
                     Used = family, Success = Fault == 0, Status = rejected ? 503 : 200, ExitCode = Fault, Reused = reuse,
                     Bytes = rejected ? 0 : timeout || cut ? Size / 2 : Size,
                     ConnectMs = setup * 0.4, TlsMs = setup * 0.6, FirstByteMs = first,
+                    ReadMs = timeout ? Deadline - setup : 12 + (rejected ? 0 : cut ? Body / 2 : Body),
                     ElapsedMs = timeout ? Deadline : first + (rejected ? 0 : cut ? Body / 2 : Body),
                     LongestPauseMs = timeout ? Deadline - first - Body / 2 : 0
                 };

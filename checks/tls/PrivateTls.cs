@@ -83,7 +83,7 @@ namespace DualRoute
             var hash = Convert.ToHexString(SHA256.HashData(Body));
             int reused = 0;
             double elapsed = 0, tls = 0;
-            using (var engine = new TransferEngine(TransferVariant.Adaptive, reuse))
+            using (var engine = new TransferEngine(TransferVariant.Selective, reuse, false, false, true))
             for (int i = 0; i < count; ++i)
             {
                 string file = Path.Combine(folder, Guid.NewGuid().ToString("N") + ".dat");
