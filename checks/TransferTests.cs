@@ -61,9 +61,59 @@ namespace DualRoute
             Check(q.Choose(request, 0, t.AddSeconds(-1), out why) == Family.Any && !q.Explored, "clock rollback");
         }
 
+        private static void SelectiveChoices()
+        {
+            var now = DateTime.UtcNow;
+            var q = new AdaptiveQuality(TransferVariant.Selective);
+            var request = new TransferRequest { Mode = TransferMode.Performance, Explore = true, AllowPaid4 = true };
+            string why;
+            Action<Family, double, double> completed = (family, wall, read) => q.Record(new TransferResult {
+                Used = family, Bytes = 524288, ElapsedMs = wall, ReadMs = read, Success = read >= 0 }, now);
+            for (int i = 0; i < 60; i++)
+            {
+                completed(Family.IPv6, i % 2 == 0 ? 10 : 190, 4);
+                q.Choose(request, 0, now, out why);
+                Check(!q.Explored, "healthy response or local overhead caused exploration");
+            }
+            completed(Family.IPv6, 95, 85);
+            request.Explore = false;
+            Check(q.Choose(request, 0, now, out why) == Family.Any && !q.Explored, "no grant");
+            request.Explore = true;
+            Check(q.Choose(request, 0, now, out why) == Family.IPv4 && q.Explored, "real body stall");
+            completed(Family.IPv4, 180, 5);
+            Check(q.Choose(request, 0, now, out why) == Family.IPv4, "ignore local latency on alternate");
+            for (int i = 0; i < 55; i++)
+            {
+                completed(Family.IPv4, i % 2 == 0 ? 80 : 10, 4);
+                Check(q.Choose(request, 0, now, out why) == Family.IPv4 && !q.Explored, "fixed interval resampling");
+            }
+            completed(Family.IPv4, 110, 100);
+            Check(q.Choose(request, 0, now, out why) == Family.IPv6 && q.Explored, "reverse on read degradation");
+            completed(Family.IPv6, 22, 6);
+            Check(q.Choose(request, 0, now, out why) == Family.IPv6, "reverse confirmed");
+            completed(Family.IPv6, 5, -1);
+            Check(q.Choose(request, 0, now, out why) == Family.IPv4, "avoid recently failed path");
+            Check(q.Choose(request, 0, now.AddMinutes(10), out why) == Family.Any, "stale result forgotten");
+            q = new AdaptiveQuality(TransferVariant.Selective);
+            for (int i = 1; i <= 4; i++)
+            {
+                completed(Family.IPv6, 25, 11);
+                q.Choose(request, 0, now, out why);
+                Check(q.Explored == (i == 4), "bounded review of sustained moderate wait");
+            }
+            Check(q.Choose(request, 0, now, out why, false) == Family.Any && !q.Explored, "no single-stack probe");
+            Check(NetworkWindow.CanReuse(1, 1, 4999, false, true, true) &&
+                !NetworkWindow.CanReuse(1, 1, 5000, false, true, true) &&
+                !NetworkWindow.CanReuse(1, 2, 100, false, true, true) &&
+                !NetworkWindow.CanReuse(1, 1, 100, true, true, true) &&
+                !NetworkWindow.CanReuse(1, 1, 100, false, false, true) &&
+                !NetworkWindow.CanReuse(1, 1, 100, false, true, false), "network window invalidation");
+        }
+
         internal static void Run(string dir)
         {
             AdaptiveChoices();
+            SelectiveChoices();
             var now = DateTime.UtcNow;
             var q = new ServiceQuality();
             var r = new TransferRequest { ExpectedBytes = 1000000000, Budget4 = 3000000000L,
@@ -215,6 +265,7 @@ namespace DualRoute
                     Check(serve.Wait(2000) && !server.Pending(), "redirect or duplicate");
                     Check(result.Status == status && result.Used == Family.IPv6 &&
                         result.Success == (status == 200 && correctHash) && result.Success == File.Exists(output), "pin, status and digest");
+                    if (result.Success) Check(TransferEngine.HasInternetMark(output), "saved file missing Internet zone");
                 }
             }
             finally { server.Stop(); File.Delete(output); }

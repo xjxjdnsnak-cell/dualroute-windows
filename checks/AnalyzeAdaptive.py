@@ -63,24 +63,28 @@ def legacy(archive):
 FIELDS = ("seed split scenario reuse arm session task step service bytes ok status family ms ttfb_ms "
           "connect_ms conn_id new_conn rx4 rx6 tx4 tx6 cpu_ms peak_bytes interruptions explore reason env "
           "delay4_ms delay6_ms fault4 fault6 change_at order allowed reported_reuse").split()
-PLAN = "service bytes env delay4_ms delay6_ms fault4 fault6 change_at".split()
+STAGES = "context_ms prepare_ms transfer_ms finish_ms read_ms quick_context sha256".split()
+PLAN = "service bytes env delay4_ms delay6_ms fault4 fault6 change_at sha256".split()
 TEXT = set("split scenario arm service reason env fault4 fault6".split())
 FLOATS = {"ms", "cpu_ms", "ttfb_ms", "connect_ms", "delay4_ms", "delay6_ms"}
 OPTIONAL = {"ttfb_ms", "connect_ms", "reported_reuse", "peak_bytes"}
-ARMS = {0: "ABCDEFG", 1: "ADEFG"}
+ARMS = {0: "ABCDEFGIJKNW", 1: "ADEFGIJKNW"}
+FLOATS.update(STAGES[:5])
+OPTIONAL.add("read_ms")
 WINDOWS = {1, 3, 5, 10, 20, 50}
 SCENARIOS = set("healthy pair reverse drift intermittent network noexplore sizes".split())
+EXTRA = set("small fast4 fast6 subtle silent".split())
 
 
 def read_rows(path, legacy_pair=False):
     seen = {}
     with path.open(encoding="utf-8-sig", newline="") as f:
         reader = csv.DictReader(f)
-        require(reader.fieldnames == FIELDS, f"unknown schema: {path}")
+        require(reader.fieldnames in (FIELDS, FIELDS+STAGES), f"unknown schema: {path}")
         for index, row in enumerate(reader, 2):
             where = f"{path.name}:{index}"
             require(None not in row and None not in row.values(), f"{where}: malformed record")
-            for key in FIELDS:
+            for key in reader.fieldnames:
                 value = row[key]
                 if key in TEXT:
                     require(value, f"{where}: empty {key}")
@@ -90,13 +94,21 @@ def read_rows(path, legacy_pair=False):
                     number = (float if key in FLOATS else int)(value)
                     require(math.isfinite(number) and number >= 0, f"{where}: invalid {key}")
                     row[key] = number
+            if reader.fieldnames == FIELDS:
+                require(row["arm"] in "ABCDEFG", f"{where}: missing stage metrics")
+                row.update(dict.fromkeys(STAGES))
+            else:
+                require(row["quick_context"] in (0, 1) and row["sha256"] in (0, 1), where)
+                require(not row["quick_context"] or row["arm"] in "IJKN", f"{where}: unexpected context reuse")
+                require(sum(row[k] for k in STAGES[:4]) <= row["ms"] + .001, f"{where}: stage time overflow")
+                require((row["read_ms"] or 0) <= row["transfer_ms"] + .001, f"{where}: read time overflow")
             for flag in ("ok", "new_conn", "explore", "allowed", "reuse"):
                 require(row[flag] in (0, 1), f"{where}: invalid {flag}")
             require(row["arm"] in set(ARMS[row["reuse"]]) and row["family"] in (4, 6)
                     and row["split"] in ("dev", "holdout") and row["ms"] > 0
-                    and row["scenario"] in SCENARIOS and row["env"] in ("A", "B")
+                    and row["scenario"] in (SCENARIOS | EXTRA) and row["env"] in ("A", "B")
                     and row["session"] and row["conn_id"] and row["bytes"] and 1 <= row["task"] <= 1000, where)
-            expected = row["scenario"] != "noexplore" and row["arm"] in "CEFG"
+            expected = row["scenario"] != "noexplore" and row["arm"] in "CEFGJKN"
             if legacy_pair:
                 i = row["task"] - 2
                 q = abs(i) % 3 if i < 7 else i % 4
@@ -176,6 +188,8 @@ def load(paths, arms, modes, count=None, cases=None, legacy_pair=False):
         for (reuse, arm), rows in clients.items():
             require(set(rows) == cells, f"{trial} {reuse} {arm}: broken task sequence")
             for key, row in rows.items():
+                if key == (1, 1):
+                    require(not row["quick_context"] and row["new_conn"], f"{trial}: not cold")
                 service = ("config", "assets")[key[1]-1] if scenario == "pair" else "object"
                 require(row["service"] == service, f"{trial} {key}: incorrect service")
                 require(all(row[k] == reference[key][k] for k in PLAN), f"{trial} {key}: workload mismatch")
@@ -222,7 +236,9 @@ def metrics(tasks, rates):
                 h_completable=sum(all(s["ideal"] is not None for s in t.steps) for t in tasks),
                 h_unavailable=sum(s["ideal"] is None for s in steps),
                 excess_injected_ms=sum(s["excess"] or 0 for s in steps),
-                failed_step_ms=sum(s["ms"] for s in steps if not s["ok"]))
+                failed_step_ms=sum(s["ms"] for s in steps if not s["ok"]),
+                **{key: sum(s[key] for s in steps) if all(s[key] is not None for s in steps) else None
+                   for key in STAGES[:-1]})
 
 
 def recovery(tasks):
@@ -326,7 +342,8 @@ def analyze(groups, rates):
                 tables["reuse"].append(dict(split=split, scenario=scene, session_tasks=length, arm=arm, n=n,
                                             fresh_mean_ms=old["elapsed_ms"]/len(fresh), pooled_mean_ms=new["elapsed_ms"]/len(runs),
                                             reused=new["reused"], **compare(fresh, runs, old, new, n)))
-        for ref in {"G": "ABCDEF", "E": "BCD", "D": "A", "F": "D"}.get(arm, ""):
+        for ref in {"G": "ABCDEF", "E": "BCD", "D": "A", "F": "D", "N": "AWGIJK",
+                    "I": "AW", "J": "G", "K": "I", "W": "A"}.get(arm, ""):
             # B/C cannot pool. Report their fresh-only cross-mode comparisons
             # explicitly, never label them as a matched keep-alive experiment.
             ref_reuse = 0 if ref in "BC" else reuse
@@ -364,17 +381,18 @@ def report(tables, rates):
         "# 本机隔离实验复算", "",
         "分开报告开发与留出种子。复用 0 表示关闭，1 表示允许。连接实际复用次数来自服务端 GET 记录。"
         "A 为 WinHTTP，B 为独立 curl，C 为旧引擎加旧策略，D 为新引擎默认，E 为新引擎加旧策略，"
-        "F 为预热后固定，G 为自适应。B、C 仅有关闭复用样本。复用标记按候选和对照顺序列出，"
+        "F 为预热后固定，G 为 1.6 自适应。W 为加来源标记与临时文件的 WinHTTP。"
+        "1.7 引擎中 I 为默认，J 为 1.6 自适应，K 为固定，N 为选择性探索。B、C 仅有关闭复用样本。复用标记按候选和对照顺序列出，"
         "跨组比较同时包含连接复用的影响，不宜单独归因于策略或引擎。",
-        "", "## 双服务 G 相比 WinHTTP 的累计转正", "",
+        "", "## 双服务相比 WinHTTP 的累计转正", "",
         "每个组合任务包含两次 GET。前五项转正次数仅统计完成结果相同且至少观察 5 项的会话。", "",
-        "|数据|复用|任务数|A 均时 ms|G 均时 ms|合格会话 / 全部|前 5 项首次转正|前 5 项持续转正|完结未领先|",
+        "|数据 / 组|复用|任务数|A 均时 ms|候选均时 ms|合格会话 / 全部|前 5 项首次转正|前 5 项持续转正|完结未领先|",
         "|---|---:|---:|---:|---:|---:|---:|---:|---:|"
     ]
     pairs = defaultdict(list)
     for r in tables["crossings"]:
-        if r["scenario"] == "pair" and r["arm"] == "G" and r["ref"] == "A":
-            pairs[r["split"], r["reuse"], r["session_tasks"]].append(r)
+        if r["scenario"] == "pair" and r["arm"] in ("G", "N") and r["ref"] == "A":
+            pairs[r["split"]+" / "+r["arm"], r["reuse"], r["session_tasks"]].append(r)
     for (split, reuse, n), rows in sorted(pairs.items()):
         same = [r for r in rows if r["same_outcomes"] and n >= 5]
         first, sustained = [sum(r[key] is not None and r[key] <= 5 for r in same)
@@ -384,13 +402,13 @@ def report(tables, rates):
                      f"{sum(r['saved_ms'] <= 0 for r in same)}|")
     lines += [
         "", "## 主要对照的整段表现", "",
-        "正常双栈看 healthy 对 D 的 P50 额外耗时是否在 5% 以内。动态场景看 G 相比 F 的配对收益及其区间。"
+        "正常双栈看 G 对 D、N 对 I 的 P50 额外耗时。动态场景看 G 对 F、N 对 K 的配对差异。"
         "更快会话列仅计墙钟差，完成结果有变化时优先比较完成率。", "",
         "|数据|场景|复用|任务数|候选 / 对照|种子|整段更快会话|平均节省 ms [95% CI]|完成率差 pp|合并 P50 开销 %|结果不同任务|",
         "|---|---|---:|---:|---|---:|---:|---:|---:|---:|---:|"
     ]
     for r in tables["paired"]:
-        if r["n"] != r["session_tasks"] or r["ref"] not in {"G": "ADFB", "E": "BC"}.get(r["arm"], ""):
+        if r["n"] != r["session_tasks"] or r["ref"] not in {"G": "ADFB", "E": "BC", "N": "AWGIJK", "J": "G"}.get(r["arm"], ""):
             continue
         lines.append(f"|{r['split']}|{r['scenario']}|{r['reuse']}/{r['ref_reuse']}|{r['n']}|{r['arm']}/{r['ref']}|"
                      f"{r['saved_ms_seeds']}|{r['wins']}/{r['pairs']}|{fmt(r['saved_ms'])} "
