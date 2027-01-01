@@ -42,9 +42,14 @@ namespace DualRoute
 
         public static ObservationContext Read()
         {
+            return Read(false);
+        }
+
+        internal static ObservationContext Read(bool direct)
+        {
             try
             {
-                var parts = NetworkInterface.GetAllNetworkInterfaces()
+                var parts = direct ? AdapterSnapshot.Read() : NetworkInterface.GetAllNetworkInterfaces()
                     .Where(item => item.OperationalStatus == OperationalStatus.Up && item.NetworkInterfaceType != NetworkInterfaceType.Loopback)
                     .Select(item =>
                     {
@@ -75,7 +80,7 @@ namespace DualRoute
                 }
                 return new ObservationContext(String.Join("|", parts).GetHashCode(), proxy);
             }
-            catch (Exception) { return new ObservationContext(0, false, false); }
+            catch (Exception) { return direct ? Read(false) : new ObservationContext(0, false, false); }
         }
     }
 }

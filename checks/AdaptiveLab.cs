@@ -15,7 +15,7 @@ namespace DualRoute
 {
     // Isolated sequential GETs, with fresh and persistent HTTP/1.1 arms interleaved.
     // Only the fixture knows the potential delay and failure outcome of BOTH routes.
-    internal static class AdaptiveLab
+    internal static partial class AdaptiveLab
     {
         private static readonly CultureInfo Invariant = CultureInfo.InvariantCulture;
         private static readonly string[] Scenarios = { "healthy", "pair", "reverse", "drift", "intermittent", "network", "noexplore", "sizes" };
@@ -31,6 +31,7 @@ namespace DualRoute
         private sealed class Options
         {
             public int Seed, Count, Session;
+            public bool ObserveHost, Immediate, LegacyPair;
             public string Csv, Arms, Reuse, Split;
             public string[] Cases;
 
@@ -43,6 +44,9 @@ namespace DualRoute
                 for (int i = 0; i < args.Length; i++)
                 {
                     string key = args[i];
+                    if (key == "--host-context") { ObserveHost = true; continue; }
+                    if (key == "--legacy-pair") { LegacyPair = true; continue; }
+                    if (key == "--immediate-check") { ObserveHost = Immediate = true; continue; }
                     if (key == "--adaptive-lab" || key == "--quick") continue;
                     if (++i == args.Length) throw new ArgumentException("Missing value for " + key);
                     string value = args[i];
@@ -58,6 +62,12 @@ namespace DualRoute
                         case "--reuse": Reuse = value; break;
                         default: throw new ArgumentException("Unknown argument " + key);
                     }
+                }
+                if (LegacyPair)
+                {
+                    Require(Split == "dev", "the published 1.5 schedule is not an unseen trace");
+                    Count = 18;
+                    Cases = new[] { "pair" };
                 }
                 Require(Seed >= 0 && Count >= 1 && Count <= 1000 && Session >= 1, "seed/count/session");
                 Require(Split == "dev" || Split == "holdout", "split must be dev or holdout");
@@ -77,6 +87,7 @@ namespace DualRoute
         private sealed class Work
         {
             public int Task, Step, Size, ChangeAt, Delay4, Delay6;
+            public bool LegacyPacing;
             public string Service, EnvironmentId = "A", Fault4 = "none", Fault6 = "none";
         }
 
@@ -97,6 +108,13 @@ namespace DualRoute
                     Task = task, Step = step, Size = random.Next(5, 12) * 65536,
                     Service = scenario == "pair" ? (step == 1 ? "config" : "assets") : "object"
                 };
+                if (options.LegacyPair)
+                {
+                    item.LegacyPacing = true;
+                    QualityLab.PairSchedule(task - 2, step - 1, out item.Size, out item.Delay4, out item.Delay6);
+                    yield return item;
+                    continue;
+                }
                 int slow = gap + random.Next(-12, 13), fast = 0;
                 bool slow4 = flip;
                 switch (scenario)
@@ -268,6 +286,19 @@ namespace DualRoute
                     + "\r\nConnection: " + (job.KeepAlive ? "keep-alive" : "close")
                     + "\r\nCache-Control: no-store\r\nContent-Length: " + length + "\r\n\r\n";
                 var data = Encoding.ASCII.GetBytes(header);
+                if (item.LegacyPacing)
+                {
+                    // Reproduce 1.5: the faster path has a later first byte.
+                    if (delay == 12) Thread.Sleep(12);
+                    stream.Write(data, 0, data.Length);
+                    for (int part = 0; part < 4; ++part)
+                    {
+                        if (part > 0 && delay != 12) Thread.Sleep(delay / 3);
+                        stream.Write(Payload, part * length / 4, length / 4);
+                    }
+                    job.Sent = length;
+                    return;
+                }
                 stream.Write(data, 0, data.Length);
                 if (length == 0) return;
                 // Both routes deliver headers and the first block immediately.
@@ -435,13 +466,14 @@ namespace DualRoute
             private static readonly TransferVariant[] Variants = { TransferVariant.Legacy, TransferVariant.Default,
                 TransferVariant.Classic, TransferVariant.Fixed, TransferVariant.Adaptive };
 
-            public Client(char name, bool reuse) { Name = name; Reuse = reuse; }
+            private readonly Options options;
+            public Client(char name, bool reuse, Options options) { Name = name; Reuse = reuse; this.options = options; }
 
             public TransferResult Fetch(TransferRequest request)
             {
                 if (Name >= 'C')
                 {
-                    if (engine == null) engine = new TransferEngine(Variants[Name - 'C'], Reuse);
+                    if (engine == null) engine = new TransferEngine(Variants[Name - 'C'], Reuse, options.ObserveHost, options.Immediate);
                     return engine.Run(request);
                 }
                 var result = new TransferResult();
@@ -490,7 +522,8 @@ namespace DualRoute
             {
                 Target = origin.Arm(exchange, completed), Mode = TransferMode.Performance, AllowPaid4 = true,
                 Lab = true, EnvironmentId = work.EnvironmentId, Service = work.Service, ExpectedBytes = work.Size,
-                Explore = scenario != "noexplore" && client.Name >= 'C' && client.Name != 'D',
+                Explore = scenario != "noexplore" && client.Name >= 'C' && client.Name != 'D' &&
+                    (!options.LegacyPair || work.Task >= 2 && work.Task <= 8),
                 Output = Path.Combine(directory, Guid.NewGuid().ToString("N") + ".dat")
             };
             try
@@ -555,14 +588,33 @@ namespace DualRoute
                     log.WriteLine("A WinHTTP, B system curl, C legacy, D default, E classic, F fixed, G adaptive.");
                     log.WriteLine("B/C fresh only. Delays are requested sleeps, not measured times. Bytes are body only.");
                     log.WriteLine("CSV " + options.Csv);
+                    if (options.LegacyPair) log.WriteLine("Published 1.5 two-routes rounds -1 to 16; seed varies arm order only.");
+                    if (options.ObserveHost)
+                    {
+                        // Keep synthetic destinations and payloads but time real host snapshots.
+                        log.WriteLine("Immediate post-check " + options.Immediate);
+                        // Compare the native fields with the Framework reference without logging identifiers.
+                        AdapterSnapshot.Read();
+                        for (int trial = 0; trial < 3; ++trial)
+                        {
+                            var watch = Stopwatch.StartNew();
+                            var standard = ObservationContext.Read();
+                            double first = watch.Elapsed.TotalMilliseconds;
+                            watch.Restart();
+                            var direct = ObservationContext.Read(true);
+                            double second = watch.Elapsed.TotalMilliseconds;
+                            Require(standard.Known && standard.Matches(direct), "different host snapshots");
+                            log.WriteLine(String.Format(Invariant, "Host context matched, reference_ms={0:F3}, direct_ms={1:F3}", first, second));
+                        }
+                    }
                     csv.WriteLine(Header);
                     foreach (string scenario in options.Cases)
                     {
                         var clients = new List<Client>();
                         foreach (char arm in options.Arms)
                         {
-                            if (options.Reuse != "1") clients.Add(new Client(arm, false));
-                            if (options.Reuse != "0" && arm != 'B' && arm != 'C') clients.Add(new Client(arm, true));
+                            if (options.Reuse != "1") clients.Add(new Client(arm, false, options));
+                            if (options.Reuse != "0" && arm != 'B' && arm != 'C') clients.Add(new Client(arm, true, options));
                         }
                         Require(clients.Count > 0, "B/C have no pooled variant");
                         var random = new Random(options.Seed ^ (Array.IndexOf(Scenarios, scenario) * 7901));

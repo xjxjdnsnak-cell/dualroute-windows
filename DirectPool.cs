@@ -7,7 +7,6 @@ using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
 using System.Security.Authentication;
-using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Threading;
 
@@ -170,7 +169,7 @@ namespace DualRoute
                             {
                                 var tls = new SslStream(connection.Wire, false);
                                 connection.Wire = tls;
-                                tls.AuthenticateAsClient(host, new X509CertificateCollection(), SslProtocols.None, true);
+                                PlatformTls.Authenticate(tls, host);
                                 result.TlsMs = watch.Elapsed.TotalMilliseconds - result.ConnectMs;
                             }
                         }

@@ -355,6 +355,15 @@ namespace DualRoute
 
         private const long Budget = 1536 * 1024;
 
+        internal static void PairSchedule(int round, int index, out int bytes, out int delay4, out int delay6)
+        {
+            var job = MakeJob("two-routes", round, index);
+            bytes = job.Size;
+            int paced = 3 * (job.Delay / 3);
+            delay4 = job.Impaired == Family.IPv4 ? paced : 12;
+            delay6 = job.Impaired == Family.IPv6 ? paced : 12;
+        }
+
         private static Job MakeJob(string scenario, int round, int index)
         {
             // Held-out requests have larger bodies and a different pacing schedule.

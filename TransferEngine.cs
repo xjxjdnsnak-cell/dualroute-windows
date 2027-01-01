@@ -14,14 +14,26 @@ using Microsoft.Win32.SafeHandles;
 
 namespace DualRoute
 {
-    // An explicit, one-file GET client. Never hooks another process, forwards
-    // arbitrary proxy traffic or learns from the bytes of unrelated connections.
+    // Explicit single-file GETs. One engine owns the connection pool, short-lived
+    // quality observations and economic reservations across download windows.
     internal sealed class TransferEngine : IDisposable
     {
         private static readonly string Curl = Path.Combine(Environment.SystemDirectory, "curl.exe");
         private readonly Dictionary<string, AdaptiveQuality> services = new Dictionary<string, AdaptiveQuality>();
         private readonly TransferVariant variant;
         private readonly DirectPool pool;
+        private readonly bool observeHostInLab;
+        private readonly bool immediateCheck;
+        private PendingSample pending;
+
+        // A completed file is available immediately. The short-lived observation
+        // cannot influence any choice until a fresh environment read after it.
+        private sealed class PendingSample
+        {
+            internal AdaptiveQuality History;
+            internal TransferResult Metrics;
+            internal DateTime Completed;
+        }
         private bool disposed;
         private readonly Dictionary<string, string> resolutions = new Dictionary<string, string>();
         private ObservationContext environment;
@@ -34,9 +46,11 @@ namespace DualRoute
 
         public TransferEngine() : this(TransferVariant.Adaptive, true) { }
 
-        internal TransferEngine(TransferVariant variant, bool reuse)
+        internal TransferEngine(TransferVariant variant, bool reuse, bool observeHostInLab = false, bool immediateCheck = false)
         {
             this.variant = variant;
+            this.observeHostInLab = observeHostInLab;
+            this.immediateCheck = immediateCheck;
             pool = new DirectPool(reuse);
         }
 
@@ -46,6 +60,7 @@ namespace DualRoute
             try
             {
                 disposed = true;
+                pending = null;
                 pool.Dispose();
                 services.Clear();
                 resolutions.Clear();
@@ -62,7 +77,7 @@ namespace DualRoute
             uint disposition, uint attributes, IntPtr template);
 
         // .NET Framework path checks can reject NTFS alternate stream syntax.
-        // Preflight before the request, then mark again after curl has closed it.
+        // Preflight before the request, then mark again after the writer closes it.
         internal static void MarkInternet(string path)
         {
             byte[] data = Encoding.ASCII.GetBytes("[ZoneTransfer]\r\nZoneId=3\r\n");
@@ -104,7 +119,8 @@ namespace DualRoute
                     if (version.FileMajorPart < 8 || (version.FileMajorPart == 8 && version.FileMinorPart < 4))
                         throw new ArgumentException("兼容模式需要系统 curl 8.4.0 或更新版本。");
                 }
-                var context = request.Lab ? new ObservationContext(0, false) : ObservationContext.Read();
+                bool simulated = request.Lab && !observeHostInLab;
+                var context = simulated ? new ObservationContext(0, false) : ObservationContext.Read(!legacy);
                 string stamp = epoch + "|" + request.EnvironmentId + "|" + (legacy ? "curl/" + ProgramStamp.Read(Curl) : "direct") + "|" + ProgramStamp.Read(Launcher.ExePath);
                 if (stamp != generation || !context.Matches(environment) || !context.Known)
                 {
@@ -114,6 +130,14 @@ namespace DualRoute
                     environment = context;
                     generation = stamp;
                 }
+                else if (pending != null && epoch == Revision)
+                {
+                    // Under the same gate, the snapshot before this job is also
+                    // the verification after its predecessor. Never cache a
+                    // snapshot in place of reading the current network.
+                    pending.History.Record(pending.Metrics, pending.Completed);
+                }
+                pending = null;
 
                 string host = request.Target.IdnHost.Trim('[', ']');
                 string authority = request.Target.GetLeftPart(UriPartial.Authority);
@@ -212,11 +236,20 @@ namespace DualRoute
                     result.Explored = quality.Explored;
                     result.Reason = why + (legacy ? "兼容传输。" : result.Reused ? "复用连接。" : "未复用连接。") +
                         (result.Success ? "" : "未完成，HTTP " + result.Status + "，传输代码 " + result.ExitCode + "。");
-                    bool same = epoch == Volatile.Read(ref revision) && context.Known &&
-                        (request.Lab || context.Matches(ObservationContext.Read()));
+                    bool immediate = legacy || immediateCheck;
+                    bool same = epoch == Revision && context.Known &&
+                        (!immediate || simulated || context.Matches(ObservationContext.Read(!legacy)));
                     if (same && (result.Success || result.ExitCode == 7 || result.ExitCode == 18 || result.ExitCode == 28 ||
                         result.ExitCode == 52 || result.ExitCode == 56 || result.Status >= 500))
-                        quality.Record(result, DateTime.UtcNow);
+                    {
+                        if (immediate) quality.Record(result, DateTime.UtcNow);
+                        else pending = new PendingSample
+                        {
+                            History = quality, Completed = DateTime.UtcNow,
+                            Metrics = new TransferResult { Success = result.Success, Used = result.Used,
+                                Bytes = result.Bytes, ElapsedMs = result.ElapsedMs }
+                        };
+                    }
                     if (!same) { Invalidate(); result.Reason += "环境变化或未知，未采纳本次样本。"; }
                     return result;
                 }

@@ -45,6 +45,7 @@ namespace DualRoute
                     if (suite == "--simulation") { AdaptiveSimulation.Run(stream, args.Contains("--holdout")); return 0; }
                     if (suite == "--pool-safety") { PoolSafety.Run(stream); return 0; }
                     if (suite == "--adaptive-lab") { AdaptiveLab.Run(stream, args); return 0; }
+                    if (suite == "--tariff-lab") { AdaptiveLab.Tariffs(stream); return 0; }
                     if (suite == "--traffic") { CheckTraffic(stream); return 0; }
                     if (suite == "--wfp") LiveWfp(stream);
                     else if (suite == "--basic" || suite == "--live-basic") Basic(stream, suite == "--live-basic");

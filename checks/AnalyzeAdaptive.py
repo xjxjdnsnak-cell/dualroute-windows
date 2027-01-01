@@ -72,7 +72,7 @@ WINDOWS = {1, 3, 5, 10, 20, 50}
 SCENARIOS = set("healthy pair reverse drift intermittent network noexplore sizes".split())
 
 
-def read_rows(path):
+def read_rows(path, legacy_pair=False):
     seen = {}
     with path.open(encoding="utf-8-sig", newline="") as f:
         reader = csv.DictReader(f)
@@ -97,10 +97,20 @@ def read_rows(path):
                     and row["scenario"] in SCENARIOS and row["env"] in ("A", "B")
                     and row["session"] and row["conn_id"] and row["bytes"] and 1 <= row["task"] <= 1000, where)
             expected = row["scenario"] != "noexplore" and row["arm"] in "CEFG"
+            if legacy_pair:
+                i = row["task"] - 2
+                q = abs(i) % 3 if i < 7 else i % 4
+                size = (384 if i < 7 else 576) + 64*q
+                delay = (115 + 14*q if i < 7 else 146 + 16*q) // 3 * 3
+                require(row["scenario"] == "pair" and row["split"] == "dev" and row["bytes"] == 1024*size
+                        and (row["delay4_ms"], row["delay6_ms"]) == ((12, delay) if row["step"] == 1 else (delay, 12)),
+                        f"{where}: not the published 1.5 two-service trace")
+                expected = expected and 0 <= i < 7
             require(row["allowed"] == expected, f"{where}: exploration authorization differs from plan")
             require(not row["explore"] or row["allowed"], f"{where}: unauthorized exploration")
             require(row["reuse"] or row["new_conn"], f"{where}: reused in fresh mode")
             require(row["reported_reuse"] in (None, 0, 1), f"{where}: invalid reuse report")
+            require(row["reported_reuse"] != row["new_conn"], f"{where}: client/server reuse conflict")
             replies = {"none": (1, 200, "ok", row["bytes"]), "503": (0, 503, "503", 0),
                        "cut": (0, 200, "cut", row["bytes"] // 4)}
             require(all(row[k] in replies for k in ("fault4", "fault6")), f"{where}: unknown fault")
@@ -132,13 +142,13 @@ class Task:
             self.optimal &= s["excess"] == 0
 
 
-def load(paths, arms, modes, count=None, cases=None):
+def load(paths, arms, modes, count=None, cases=None, legacy_pair=False):
     # One sequence per independently seeded scenario and session. Both steps of
     # a pair must be present and successful before *any* useful bytes are credited.
     sessions = defaultdict(lambda: defaultdict(dict))
     splits = {}
     for path in paths:
-        for row in read_rows(path):
+        for row in read_rows(path, legacy_pair):
             seed, split = row["seed"], row["split"]
             require(splits.setdefault(seed, split) == split, f"seed {seed} appears in both splits")
             trial = split, row["scenario"], seed, row["session"]
@@ -307,6 +317,15 @@ def analyze(groups, rates):
             tables["prefix"].append(dict(key, n=n, seeds=len({seed for seed, _ in runs}),
                                          sessions=len(runs), mean_session_ms=m["elapsed_ms"]/len(runs), **m))
     for (split, scene, reuse, arm, length), runs in sorted(groups.items()):
+        fresh = groups.get((split, scene, 0, arm, length))
+        if reuse and fresh:
+            require(fresh.keys() == runs.keys(), f"unpaired pooling seeds in {scene}, {arm}")
+            for n in sorted(w for w in WINDOWS | {length} if w <= length):
+                old = summary[split, scene, 0, length, arm, n]
+                new = summary[split, scene, 1, length, arm, n]
+                tables["reuse"].append(dict(split=split, scenario=scene, session_tasks=length, arm=arm, n=n,
+                                            fresh_mean_ms=old["elapsed_ms"]/len(fresh), pooled_mean_ms=new["elapsed_ms"]/len(runs),
+                                            reused=new["reused"], **compare(fresh, runs, old, new, n)))
         for ref in {"G": "ABCDEF", "E": "BCD", "D": "A", "F": "D"}.get(arm, ""):
             # B/C cannot pool. Report their fresh-only cross-mode comparisons
             # explicitly, never label them as a matched keep-alive experiment.
@@ -383,7 +402,8 @@ def report(tables, rates):
         "跨会话合计为 elapsed_ms，平均每会话为 mean_session_ms。双服务任务累加两步，全部成功才记有效字节。"
         "成功耗时分位数用最近秩。十进制 MB/s 分母含失败时间。failures.csv 保留原始失败步骤。"
         "首字节取成功 GET，建连计时仅纳入新连接。两者均忽略缺失值，各客户端计时起点可能不同。",
-        "- paired.csv 在相同负载、种子、任务位置配对。cross_mode 为真标示跨复用比较。"
+        "- 有开关两组时，reuse.csv 比较同一客户端开关复用的差异，以关闭为对照。策略会受实际耗时影响，D 最适合隔离连接复用。"
+        "paired.csv 在相同负载、种子、任务位置配对。cross_mode 为真标示跨复用比较。"
         "节省为对照减候选的整段毫秒，正值更快。"
         "结果不同时不能以更早失败认定胜出，应先核对完成率及匹配成功任务的平均节省。"
         "P50 开销为候选除以对照减一的百分比，正值更慢。pooled 指合并全部成功任务，其他点估计先在每个种子内平均会话。",
@@ -408,6 +428,7 @@ def report(tables, rates):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--legacy", type=Path)
+    parser.add_argument("--legacy-pair", action="store_true", help="verify the published 1.5 rounds -1 to 16")
     parser.add_argument("csv", nargs="*", type=Path)
     parser.add_argument("--out", type=Path)
     parser.add_argument("--arms", "--arm", default="ABCDEFG", help="expected arms, e.g. DEFG")
@@ -431,7 +452,7 @@ def main():
     if not arms or set(arms)-set(ARMS[0]) or not all(math.isfinite(r) and r >= 0 for r in rates):
         parser.error("invalid arms or tariffs")
     cases = SCENARIOS if args.scenario == "all" else set(args.scenario.split(",")) if args.scenario else None
-    groups = load(args.csv, arms, modes, args.count, cases)
+    groups = load(args.csv, arms, modes, 18 if args.legacy_pair else args.count, cases, args.legacy_pair)
     tables = analyze(groups, rates)
     args.out.mkdir(parents=True, exist_ok=True)
     # Keep a header for empty exports, including when a previous run had failures.

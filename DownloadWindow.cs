@@ -201,8 +201,10 @@ namespace DualRoute
                 string family = result.Used == Family.Any ? "地址族未知" : result.Used.ToString();
                 state.Text = (result.Success ? "已核对并保存" : "未保存") + " · " + family + " · " + Traffic.Bytes(result.Bytes) +
                     (result.Success ? " · " + (result.Speed / 1000000).ToString("0.##") + " MB/s" : "") +
-                    " · 正文估算 " + UsageLedger.Cost(result.Estimate(request)) + " 元\n" +
-                    "建连 " + Ms(result.ConnectMs) + " · TLS " + Ms(result.TlsMs) + " · 首字节 " + Ms(result.FirstByteMs) +
+                    (result.Success ? " · 正文估算 " + UsageLedger.Cost(result.Estimate(request)) + " 元\n" :
+                        " · 仅显示已写入的字节，失败请求仍可能计费。\n") +
+                    (result.Reused ? "沿用已建立的连接" : "建连 " + Ms(result.ConnectMs) + " · TLS " + Ms(result.TlsMs)) +
+                    " · 首字节 " + Ms(result.FirstByteMs) +
                     " · 全程 " + Ms(result.ElapsedMs) +
                     (result.LongestPauseMs >= 250 ? "\n最长文件进度停顿约 " + Ms(result.LongestPauseMs) + "，可能包含磁盘或缓冲等待。" : "") +
                     "\n" + result.Reason;
