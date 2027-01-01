@@ -19,7 +19,7 @@ namespace DualRoute
         private readonly StackPanel fields = new StackPanel();
         private readonly TextBox url, size, hash, service, pin, rate4, rate6, budget, floor, cap;
         private readonly RadioButton performance, economy, strict;
-        private readonly CheckBox allow4, explore;
+        private readonly CheckBox allow4, explore, compatibility;
         private readonly TextBlock state;
         private readonly Button start, cancel;
         private CancellationTokenSource active;
@@ -49,7 +49,7 @@ namespace DualRoute
             DockPanel.SetDock(state, Dock.Bottom);
             panel.Children.Add(state);
             panel.Children.Add(new ScrollViewer { Content = fields, VerticalScrollBarVisibility = ScrollBarVisibility.Auto });
-            fields.Children.Add(Note("只下载你指定的 HTTPS 文件。使用系统 curl 直连，绕过代理。请使用公开直链，不会跟随重定向或重发已发出的请求。"));
+            fields.Children.Add(Note("仅下载公开 HTTPS 直链，绕过代理。默认复用已核对地址族的连接，不跟随跳转或重发请求。切换引擎会重置学习历史。"));
             url = Field(fields, "HTTPS 直链", 0);
             var line = Row();
             size = Field(line, "准确文件大小（字节）", 176);
@@ -65,6 +65,8 @@ namespace DualRoute
             allow4 = new CheckBox { Content = "授权本次经济下载在达到回退条件时使用 IPv4", Margin = explore.Margin };
             fields.Children.Add(explore);
             fields.Children.Add(allow4);
+            compatibility = new CheckBox { Content = "使用 1.5 兼容模式（系统 curl，每次独立传输）", Margin = explore.Margin };
+            fields.Children.Add(compatibility);
             var costs = Row();
             rate4 = Field(costs, "IPv4 单价（元/GB）", 146);
             rate6 = Field(costs, "IPv6 单价（元/GB）", 146);
@@ -80,6 +82,7 @@ namespace DualRoute
                 floor.IsEnabled = budget.IsEnabled = cap.IsEnabled = allow4.IsEnabled && allow4.IsChecked == true;
             };
             Action reset = () => { allow4.IsChecked = false; explore.IsChecked = false; update(); };
+            compatibility.Click += (s, e) => reset();
             foreach (var radio in new[] { performance, economy, strict }) radio.Checked += (s, e) => reset();
             foreach (var input in new[] { url, service, size, pin, hash }) input.TextChanged += (s, e) => reset();
             allow4.Checked += (s, e) => update();
@@ -151,6 +154,7 @@ namespace DualRoute
                 Target = uri, Service = service.Text.Trim(), ExpectedBytes = bytes, Pin6 = pin.Text.Trim(), Sha256 = hash.Text.Trim(),
                 Mode = fast ? TransferMode.Performance : paid || economy.IsChecked == true ? TransferMode.Economy : TransferMode.Strict6,
                 Explore = fast && explore.IsChecked == true, AllowPaid4 = fast || paid,
+                Compatibility = compatibility.IsChecked == true,
                 Budget4 = paid ? (long)(Number(budget) * 1000000000m) : 0,
                 MaximumFallbackCost = paid ? Number(cap) : 0,
                 MinimumBytesPerSecond = paid ? (long)(Number(floor) * 1000000m) : 0,
@@ -197,15 +201,17 @@ namespace DualRoute
                 string family = result.Used == Family.Any ? "地址族未知" : result.Used.ToString();
                 state.Text = (result.Success ? "已核对并保存" : "未保存") + " · " + family + " · " + Traffic.Bytes(result.Bytes) +
                     (result.Success ? " · " + (result.Speed / 1000000).ToString("0.##") + " MB/s" : "") +
-                    " · 正文估算 " + UsageLedger.Cost(result.Estimate(request)) + " 元\n" +
-                    "建连 " + Ms(result.ConnectMs) + " · TLS " + Ms(result.TlsMs) + " · 首字节 " + Ms(result.FirstByteMs) +
+                    (result.Success ? " · 正文估算 " + UsageLedger.Cost(result.Estimate(request)) + " 元\n" :
+                        " · 仅显示已写入的字节，失败请求仍可能计费。\n") +
+                    (result.Reused ? "沿用已建立的连接" : "建连 " + Ms(result.ConnectMs) + " · TLS " + Ms(result.TlsMs)) +
+                    " · 首字节 " + Ms(result.FirstByteMs) +
                     " · 全程 " + Ms(result.ElapsedMs) +
                     (result.LongestPauseMs >= 250 ? "\n最长文件进度停顿约 " + Ms(result.LongestPauseMs) + "，可能包含磁盘或缓冲等待。" : "") +
                     "\n" + result.Reason;
             }
             catch (ArgumentException ex) { state.Text = ex.Message; }
             catch (OperationCanceledException) { state.Text = "已取消。已传输的流量仍可能计费。"; }
-            catch (Exception) { state.Text = "下载未完成。请检查地址、网络、系统 curl 和保存目录权限。未自动重发请求。"; }
+            catch (Exception) { state.Text = "下载未完成。请检查地址、网络、证书和保存目录权限。未自动重发请求。"; }
             finally
             {
                 if (active != null)

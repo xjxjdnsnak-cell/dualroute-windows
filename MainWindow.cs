@@ -459,6 +459,7 @@ namespace DualRoute
                 tcpTimer.Stop();
                 StopSession();
                 StopMonitor();
+                downloads.Dispose();
                 usage.Flush();
             };
         }
@@ -858,10 +859,12 @@ namespace DualRoute
 
         private void NetworkChanged(object sender, EventArgs args)
         {
+            // Invalidate queued transfer consent even while the UI is busy.
+            downloads.Invalidate();
             Window.Dispatcher.BeginInvoke(new Action(() =>
             {
                 if (closed) return;
-                Invalidate("网络已变化");
+                Invalidate("网络已变化", null, true);
             }));
         }
 
@@ -880,9 +883,9 @@ namespace DualRoute
             Find<TextBlock>("ProbeTime").Text = label;
         }
 
-        private void Invalidate(string label, ObservationContext next = null)
+        private void Invalidate(string label, ObservationContext next = null, bool downloadsInvalidated = false)
         {
-            downloads.Invalidate();
+            if (!downloadsInvalidated) downloads.Invalidate();
             DisableProbes();
             networkRevision++;
             probes.Reset(next);

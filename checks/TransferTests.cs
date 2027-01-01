@@ -30,8 +30,40 @@ namespace DualRoute
                     ElapsedMs = mbps > 0 ? 1000 / mbps : 1000 }, now);
         }
 
+        private static void AdaptiveChoices()
+        {
+            var t = DateTime.UtcNow;
+            var q = new AdaptiveQuality(TransferVariant.Adaptive);
+            var request = new TransferRequest { Mode = TransferMode.Performance, AllowPaid4 = true };
+            Action<Family, double> record = (family, ms) => q.Record(new TransferResult {
+                Used = family, Bytes = 1000000, ElapsedMs = ms, Success = ms > 0 }, t);
+            string why;
+            Check(q.Choose(request, 0, t, out why) == Family.Any, "adaptive cold");
+            for (int i = 0; i < 30; ++i)
+            {
+                record(Family.IPv6, 100);
+                Check(q.Choose(request, 0, t, out why) == Family.Any && !q.Explored, "no passive forced sample");
+            }
+            record(Family.IPv4, 20); // A legitimate alternate connection, without an exploratory GET.
+            Check(q.Choose(request, 0, t, out why) == Family.IPv4 && !q.Explored, "learn from natural pair");
+            record(Family.IPv4, 110);
+            Check(q.Choose(request, 0, t, out why) == Family.IPv4 && !q.Explored, "no change probe without grant");
+            request.Explore = true;
+            Check(q.Choose(request, 0, t, out why) == Family.IPv6 && q.Explored, "authorized change check");
+            record(Family.IPv6, 25);
+            Check(q.Choose(request, 0, t, out why) == Family.IPv6 && !q.Explored, "old average retired");
+            record(Family.IPv6, 0);
+            Check(q.Choose(request, 0, t, out why) == Family.IPv4, "recent failure");
+            record(Family.IPv4, 0);
+            Check(q.Choose(request, 0, t, out why) == Family.Any, "both failed");
+            Check(q.Choose(request, 0, t.AddMinutes(10), out why) == Family.Any && !q.Explored, "adaptive expiry");
+            record(Family.IPv6, 40);
+            Check(q.Choose(request, 0, t.AddSeconds(-1), out why) == Family.Any && !q.Explored, "clock rollback");
+        }
+
         internal static void Run(string dir)
         {
+            AdaptiveChoices();
             var now = DateTime.UtcNow;
             var q = new ServiceQuality();
             var r = new TransferRequest { ExpectedBytes = 1000000000, Budget4 = 3000000000L,
@@ -102,7 +134,26 @@ namespace DualRoute
             VerifyGet(dir, 200, true);
             VerifyGet(dir, 200, false);
             VerifyGet(dir, 302, true);
+            CheckLocalFailure(dir);
             CheckJobClose();
+        }
+
+        private static void CheckLocalFailure(string directory)
+        {
+            var request = new TransferRequest { ExpectedBytes = 3 };
+            var body = System.Text.Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc");
+            string path = Path.Combine(directory, Guid.NewGuid().ToString("N") + ".part");
+            var result = new TransferResult();
+            using (var response = new MemoryStream(body))
+            {
+                try { new FileResponse(response, result, Stopwatch.StartNew()).Read(request, path, CancellationToken.None); }
+                catch (InvalidOperationException ex)
+                {
+                    Check(ex.InnerException is IOException && !result.Success, "storage failure misclassified");
+                    return;
+                }
+            }
+            throw new InvalidOperationException("missing file accepted");
         }
 
         private static void CheckJobClose()
